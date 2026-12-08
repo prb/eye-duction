@@ -1,0 +1,57 @@
+[project]
+name = "eye-duction"
+version = "0.1.0"
+description = "Measure right-eye abduction (pupil/iris position and visible lateral conjunctiva) across time-series selfie images."
+requires-python = ">=3.12"
+dependencies = [
+    "mediapipe>=0.10.21",
+    "numpy>=2.0.0",
+    "opencv-python-headless>=4.10.0",
+    "pillow>=11.0.0",
+    "pillow-heif>=0.20.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "hypothesis>=6.100.0",
+    "mypy>=1.11.0",
+    "pytest>=8.3.0",
+    "ruff>=0.7.0",
+]
+
+[project.scripts]
+eye-duction = "eye_duction.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/eye_duction"]
+
+[tool.uv]
+exclude-newer = "P3D"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unused_ignores = true
+disallow_any_generics = true
+
+[[tool.mypy.overrides]]
+module = [
+    "cv2.*",
+    "mediapipe.*",
+    "pillow_heif.*",
+]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

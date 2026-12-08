@@ -1,0 +1,477 @@
+"""Command-line interface for batch eye-duction time-series analysis."""
+
+from __future__ import annotations
+
+import os
+
+os.environ.setdefault("MPLCONFIGDIR", "/tmp/eye-duction-mpl")
+
+import argparse
+import csv
+import sys
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+
+import cv2
+
+from eye_duction.detector import (
+    DetectionError,
+    EyeDetectionResult,
+    RightEyeDetector,
+    calibrate_from_references,
+    load_image_rgb,
+    render_debug_overlay,
+)
+from eye_duction.geometry import DEFAULT_STRAIGHT_AHEAD_RATIO, Calibration
+from eye_duction.metadata import (
+    SUPPORTED_EXTENSIONS,
+    CaptureTimestamp,
+    extract_capture_timestamp,
+    list_image_files,
+)
+
+
+@dataclass(frozen=True)
+class TimeSeriesRecord:
+    """Single row of the eye-duction measurement time series."""
+
+    timestamp: datetime
+    timestamp_source: str
+    filename: str
+    status: str
+    error: str
+    score: float | None
+    score_raw: float | None
+    pupil_rel_pos: float | None
+    conjunctiva_score: float | None
+    lateral_sclera_px: float | None
+    lateral_sclera_ratio: float | None
+    lateral_sclera_area_ratio: float | None
+    eye_width_px: float | None
+    iris_radius_px: float | None
+    pupil_refined: bool | None
+    iris_refined: bool | None
+    lateral_canthus_refined: bool | None
+    medial_canthus_refined: bool | None
+
+
+CSV_COLUMNS: tuple[str, ...] = (
+    "timestamp",
+    "timestamp_source",
+    "filename",
+    "status",
+    "score",
+    "score_raw",
+    "pupil_rel_pos",
+    "conjunctiva_score",
+    "lateral_sclera_px",
+    "lateral_sclera_ratio",
+    "lateral_sclera_area_ratio",
+    "eye_width_px",
+    "iris_radius_px",
+    "pupil_refined",
+    "iris_refined",
+    "lateral_canthus_refined",
+    "medial_canthus_refined",
+    "error",
+)
+
+
+def _fmt_float(value: float | None, decimals: int = 4) -> str:
+    if value is None:
+        return ""
+    return f"{value:.{decimals}f}"
+
+
+def _fmt_bool(value: bool | None) -> str:
+    if value is None:
+        return ""
+    return "true" if value else "false"
+
+
+def _sort_key(item: tuple[Path, CaptureTimestamp]) -> tuple[float, str]:
+    path, ts = item
+    return (ts.timestamp.timestamp(), path.name)
+
+
+def _find_named_reference(reference_dir: Path, stem_upper: str) -> Path | None:
+    if not reference_dir.is_dir():
+        return None
+    for path in sorted(reference_dir.iterdir()):
+        if (
+            path.is_file()
+            and path.suffix.lower() in SUPPORTED_EXTENSIONS
+            and path.stem.upper() == stem_upper
+        ):
+            return path
+    return None
+
+
+def resolve_reference_paths(
+    *,
+    reference_dir: Path | None,
+    straight_path: Path | None,
+    other_eye_path: Path | None,
+    no_calibrate: bool,
+) -> tuple[Path | None, Path | None]:
+    """Resolve STRAIGHT and OTHER_EYE reference paths from explicit flags or reference_dir."""
+    if no_calibrate:
+        return None, None
+    resolved_straight = straight_path
+    resolved_other = other_eye_path
+    if reference_dir is not None and reference_dir.is_dir():
+        if resolved_straight is None:
+            resolved_straight = _find_named_reference(reference_dir, "STRAIGHT")
+        if resolved_other is None:
+            resolved_other = _find_named_reference(reference_dir, "OTHER_EYE")
+    return resolved_straight, resolved_other
+
+
+def process_directory(
+    input_dir: Path,
+    *,
+    model_path: Path | None = None,
+    overlay_dir: Path | None = None,
+    straight_ahead_ratio: float = DEFAULT_STRAIGHT_AHEAD_RATIO,
+    buried_pupil_ratio: float | None = None,
+    straight_ref_path: Path | None = None,
+    other_eye_ref_path: Path | None = None,
+    mirrored: bool = False,
+) -> tuple[list[TimeSeriesRecord], Calibration]:
+    """Process all supported images in input_dir sorted chronologically."""
+    image_paths = list_image_files(input_dir)
+    stamped: list[tuple[Path, CaptureTimestamp]] = [
+        (path, extract_capture_timestamp(path)) for path in image_paths
+    ]
+    stamped.sort(key=_sort_key)
+
+    if overlay_dir is not None:
+        overlay_dir.mkdir(parents=True, exist_ok=True)
+
+    records: list[TimeSeriesRecord] = []
+    with RightEyeDetector(
+        model_path=model_path,
+        straight_ahead_ratio=straight_ahead_ratio,
+    ) as detector:
+        if straight_ref_path is not None or other_eye_ref_path is not None:
+            calibration = calibrate_from_references(
+                detector,
+                straight_path=straight_ref_path,
+                other_eye_path=other_eye_ref_path,
+                mirrored=mirrored,
+            )
+        else:
+            calibration = Calibration(
+                straight_ahead_ratio=straight_ahead_ratio,
+                buried_pupil_ratio=buried_pupil_ratio,
+            )
+
+        for path, cap_ts in stamped:
+            try:
+                rgb = load_image_rgb(path, mirrored=mirrored)
+                result: EyeDetectionResult = detector.detect_rgb(rgb, calibration=calibration)
+                meas = result.measurement
+
+                if overlay_dir is not None:
+                    overlay_bgr = render_debug_overlay(
+                        rgb,
+                        result,
+                        calibration=calibration,
+                        label=f"{path.name} ({cap_ts.timestamp.strftime('%Y-%m-%d %H:%M')})",
+                    )
+                    overlay_path = overlay_dir / f"{path.stem}_overlay.png"
+                    cv2.imwrite(str(overlay_path), overlay_bgr)
+
+                records.append(
+                    TimeSeriesRecord(
+                        timestamp=cap_ts.timestamp,
+                        timestamp_source=cap_ts.source,
+                        filename=path.name,
+                        status="ok",
+                        error="",
+                        score=meas.score,
+                        score_raw=meas.score_raw,
+                        pupil_rel_pos=meas.pupil_rel_pos,
+                        conjunctiva_score=meas.conjunctiva_score,
+                        lateral_sclera_px=meas.lateral_sclera_px,
+                        lateral_sclera_ratio=meas.lateral_sclera_ratio,
+                        lateral_sclera_area_ratio=result.lateral_sclera_area_ratio,
+                        eye_width_px=meas.eye_width_px,
+                        iris_radius_px=meas.iris_radius_px,
+                        pupil_refined=result.pupil_refined,
+                        iris_refined=result.iris_refined,
+                        lateral_canthus_refined=result.lateral_canthus_refined,
+                        medial_canthus_refined=result.medial_canthus_refined,
+                    )
+                )
+            except (DetectionError, ValueError, OSError) as exc:
+                records.append(
+                    TimeSeriesRecord(
+                        timestamp=cap_ts.timestamp,
+                        timestamp_source=cap_ts.source,
+                        filename=path.name,
+                        status="error",
+                        error=str(exc),
+                        score=None,
+                        score_raw=None,
+                        pupil_rel_pos=None,
+                        conjunctiva_score=None,
+                        lateral_sclera_px=None,
+                        lateral_sclera_ratio=None,
+                        lateral_sclera_area_ratio=None,
+                        eye_width_px=None,
+                        iris_radius_px=None,
+                        pupil_refined=None,
+                        iris_refined=None,
+                        lateral_canthus_refined=None,
+                        medial_canthus_refined=None,
+                    )
+                )
+    return records, calibration
+
+
+def write_csv(records: Sequence[TimeSeriesRecord], output_path: Path) -> None:
+    """Write measurement time-series records to a CSV file."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(CSV_COLUMNS)
+        for rec in records:
+            writer.writerow(
+                [
+                    rec.timestamp.isoformat(),
+                    rec.timestamp_source,
+                    rec.filename,
+                    rec.status,
+                    _fmt_float(rec.score, 3),
+                    _fmt_float(rec.score_raw, 3),
+                    _fmt_float(rec.pupil_rel_pos, 4),
+                    _fmt_float(rec.conjunctiva_score, 3),
+                    _fmt_float(rec.lateral_sclera_px, 2),
+                    _fmt_float(rec.lateral_sclera_ratio, 4),
+                    _fmt_float(rec.lateral_sclera_area_ratio, 4),
+                    _fmt_float(rec.eye_width_px, 2),
+                    _fmt_float(rec.iris_radius_px, 2),
+                    _fmt_bool(rec.pupil_refined),
+                    _fmt_bool(rec.iris_refined),
+                    _fmt_bool(rec.lateral_canthus_refined),
+                    _fmt_bool(rec.medial_canthus_refined),
+                    rec.error,
+                ]
+            )
+
+
+def write_timeline_plot(records: Sequence[TimeSeriesRecord], plot_path: Path) -> bool:
+    """Plot the pupil-axial duction score time series to an image file."""
+    valid = [r for r in records if r.status == "ok" and r.score is not None]
+    if not valid:
+        return False
+
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.ticker import FuncFormatter
+
+    times = [r.timestamp for r in valid]
+    scores = [r.score for r in valid if r.score is not None]
+    x_positions = list(range(len(times)))
+    labels = [t.strftime("%Y-%m-%d\n%H:%M") for t in times]
+
+    fig, ax = plt.subplots(figsize=(8, 4.5), dpi=150)
+    ax.plot(x_positions, scores, marker="o", linewidth=2, markersize=6, color="#1f77b4")
+    ax.set_ylim(-0.2, 4.2)
+    ax.set_yticks([0, 1, 2, 3, 4])
+    ax.set_xticks(x_positions)
+    ax.xaxis.set_major_formatter(
+        FuncFormatter(lambda val, _pos: labels[round(val)] if 0 <= round(val) < len(labels) else "")
+    )
+    ax.set_ylabel("Right Eye Duction Score (0 = buried, 4 = straight)")
+    ax.set_xlabel("Capture Timestamp")
+    ax.set_title("Right Eye Pupil Axial Position Time Series")
+    ax.grid(True, linestyle="--", alpha=0.4)
+    fig.autofmt_xdate()
+    fig.tight_layout()
+
+    plot_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(plot_path)
+    plt.close(fig)
+    return True
+
+
+def _print_summary(
+    records: Sequence[TimeSeriesRecord],
+    calibration: Calibration,
+    straight_ref: Path | None,
+    other_ref: Path | None,
+) -> None:
+    if straight_ref is not None or other_ref is not None:
+        parts = []
+        if calibration.buried_pupil_ratio is not None:
+            parts.append(f"0.0 anchor={calibration.buried_pupil_ratio * 100:.1f}%")
+        parts.append(f"4.0 anchor={calibration.straight_ahead_ratio * 100:.1f}%")
+        sources = [p.name for p in (other_ref, straight_ref) if p is not None]
+        print(f"Calibration ({', '.join(sources)}): {', '.join(parts)}\n")
+
+    header = (
+        f"{'Timestamp':<26} {'File':<16} {'Score':>6} {'Raw':>6} "
+        f"{'Pupil%':>7} {'Gap(px)':>8} {'Status':<8}"
+    )
+    print(header)
+    print("-" * len(header))
+    for rec in records:
+        ts_str = rec.timestamp.isoformat(timespec="seconds")
+        score_s = f"{rec.score:.2f}" if rec.score is not None else "-"
+        raw_s = f"{rec.score_raw:.2f}" if rec.score_raw is not None else "-"
+        pos_s = f"{rec.pupil_rel_pos * 100:.1f}%" if rec.pupil_rel_pos is not None else "-"
+        gap_s = f"{rec.lateral_sclera_px:.1f}" if rec.lateral_sclera_px is not None else "-"
+        status_s = rec.status if rec.status == "ok" else f"ERR: {rec.error}"
+        print(
+            f"{ts_str:<26} {rec.filename:<16} {score_s:>6} {raw_s:>6} "
+            f"{pos_s:>7} {gap_s:>8} {status_s}"
+        )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Create the CLI argument parser."""
+    parser = argparse.ArgumentParser(
+        prog="eye-duction",
+        description=(
+            "Measure right-eye pupil axial position across a directory of selfie images "
+            "on a 0 (fully buried on right) to 4 (pointing straight forward) scale."
+        ),
+    )
+    parser.add_argument(
+        "input_dir",
+        nargs="?",
+        type=Path,
+        default=Path("images"),
+        help="Directory containing selfie images (default: images)",
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        default=Path("output/measurements.csv"),
+        help="CSV output path (default: output/measurements.csv)",
+    )
+    parser.add_argument(
+        "--overlay-dir",
+        type=Path,
+        default=Path("output/overlays"),
+        help="Directory for annotated verification images (default: output/overlays)",
+    )
+    parser.add_argument(
+        "--no-overlays",
+        action="store_true",
+        help="Disable saving annotated verification images",
+    )
+    parser.add_argument(
+        "--plot",
+        type=Path,
+        default=None,
+        help="Optional path to save a time-series chart (e.g. output/timeline.png)",
+    )
+    parser.add_argument(
+        "--reference-dir",
+        type=Path,
+        default=Path("reference"),
+        help=(
+            "Directory containing STRAIGHT and/or OTHER_EYE calibration photos (default: reference)"
+        ),
+    )
+    parser.add_argument(
+        "--calibrate-straight",
+        type=Path,
+        default=None,
+        help="Explicit path to a straight-ahead reference image (overrides reference-dir)",
+    )
+    parser.add_argument(
+        "--calibrate-other-eye",
+        type=Path,
+        default=None,
+        help=(
+            "Explicit path to a fully abducted other-eye reference image (overrides reference-dir)"
+        ),
+    )
+    parser.add_argument(
+        "--no-calibrate",
+        action="store_true",
+        help="Disable reference-image calibration and use manual anchor flags",
+    )
+    parser.add_argument(
+        "--straight-ahead-pos",
+        type=float,
+        default=DEFAULT_STRAIGHT_AHEAD_RATIO,
+        help=(
+            "Fallback normalized pupil axial position (0..1) when looking straight ahead "
+            f"(default: {DEFAULT_STRAIGHT_AHEAD_RATIO})"
+        ),
+    )
+    parser.add_argument(
+        "--buried-pos",
+        type=float,
+        default=None,
+        help="Fallback normalized pupil axial position (0..1) at score 0 when uncalibrated",
+    )
+    parser.add_argument(
+        "--mirrored",
+        action="store_true",
+        help="Set if selfie images are horizontally mirrored",
+    )
+    parser.add_argument(
+        "--model",
+        type=Path,
+        default=None,
+        help="Optional path to MediaPipe face_landmarker.task model file",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    overlay_dir: Path | None = None if args.no_overlays else args.overlay_dir
+    straight_ref, other_ref = resolve_reference_paths(
+        reference_dir=args.reference_dir,
+        straight_path=args.calibrate_straight,
+        other_eye_path=args.calibrate_other_eye,
+        no_calibrate=args.no_calibrate,
+    )
+    try:
+        records, calibration = process_directory(
+            args.input_dir,
+            model_path=args.model,
+            overlay_dir=overlay_dir,
+            straight_ahead_ratio=args.straight_ahead_pos,
+            buried_pupil_ratio=args.buried_pos,
+            straight_ref_path=straight_ref,
+            other_eye_ref_path=other_ref,
+            mirrored=args.mirrored,
+        )
+    except FileNotFoundError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    if not records:
+        print(f"No supported images found in {args.input_dir}", file=sys.stderr)
+        return 1
+
+    write_csv(records, args.output)
+    _print_summary(records, calibration, straight_ref, other_ref)
+    print(f"\nWrote {len(records)} row(s) to {args.output}")
+    if overlay_dir is not None:
+        print(f"Saved verification overlay(s) to {overlay_dir}")
+
+    if args.plot is not None and write_timeline_plot(records, args.plot):
+        print(f"Saved timeline chart to {args.plot}")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

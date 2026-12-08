@@ -1,0 +1,274 @@
+"""Unit and Hypothesis property-based tests for eye abduction geometry."""
+
+from __future__ import annotations
+
+import math
+
+import pytest
+from hypothesis import given
+from hypothesis import strategies as st
+
+from eye_duction.geometry import Calibration, EyeGeometry, Point2D, compute_duction_measurement
+
+_FINITE_COORD = st.floats(min_value=-1e4, max_value=1e4, allow_nan=False, allow_infinity=False)
+_EYE_WIDTH = st.floats(min_value=20.0, max_value=2000.0, allow_nan=False, allow_infinity=False)
+_ANGLE = st.floats(min_value=-math.pi, max_value=math.pi, allow_nan=False, allow_infinity=False)
+_STRAIGHT_RATIO = st.floats(min_value=0.4, max_value=0.65, allow_nan=False, allow_infinity=False)
+
+
+def _make_geometry(
+    lat: Point2D,
+    eye_width: float,
+    angle: float,
+    pupil_rel: float,
+    iris_rel_radius: float,
+    perp_offset: float = 0.0,
+) -> EyeGeometry:
+    ux, uy = math.cos(angle), math.sin(angle)
+    nx, ny = -uy, ux
+    med = Point2D(lat.x + eye_width * ux, lat.y + eye_width * uy)
+    p_dist = pupil_rel * eye_width
+    pup = Point2D(lat.x + p_dist * ux + perp_offset * nx, lat.y + p_dist * uy + perp_offset * ny)
+    iris_r = iris_rel_radius * eye_width
+    return EyeGeometry(
+        lateral_canthus=lat,
+        medial_canthus=med,
+        pupil_center=pup,
+        pupil_radius=iris_r * 0.25,
+        iris_center=pup,
+        iris_radius=iris_r,
+    )
+
+
+def _rotate_point(pt: Point2D, theta: float) -> Point2D:
+    c, s = math.cos(theta), math.sin(theta)
+    return Point2D(pt.x * c - pt.y * s, pt.x * s + pt.y * c)
+
+
+@given(
+    lat_x=_FINITE_COORD,
+    lat_y=_FINITE_COORD,
+    eye_width=_EYE_WIDTH,
+    angle=_ANGLE,
+    iris_rel=st.floats(min_value=0.05, max_value=0.30, allow_nan=False, allow_infinity=False),
+    pupil_rel=st.floats(min_value=-0.2, max_value=1.2, allow_nan=False, allow_infinity=False),
+    tx=_FINITE_COORD,
+    ty=_FINITE_COORD,
+    straight_ratio=_STRAIGHT_RATIO,
+)
+def test_translation_invariance(
+    lat_x: float,
+    lat_y: float,
+    eye_width: float,
+    angle: float,
+    iris_rel: float,
+    pupil_rel: float,
+    tx: float,
+    ty: float,
+    straight_ratio: float,
+) -> None:
+    """Translating all eye landmarks by (tx, ty) preserves all measurements."""
+    geom = _make_geometry(Point2D(lat_x, lat_y), eye_width, angle, pupil_rel, iris_rel)
+    shifted = EyeGeometry(
+        lateral_canthus=Point2D(geom.lateral_canthus.x + tx, geom.lateral_canthus.y + ty),
+        medial_canthus=Point2D(geom.medial_canthus.x + tx, geom.medial_canthus.y + ty),
+        pupil_center=Point2D(geom.pupil_center.x + tx, geom.pupil_center.y + ty),
+        pupil_radius=geom.pupil_radius,
+        iris_center=Point2D(geom.iris_center.x + tx, geom.iris_center.y + ty),
+        iris_radius=geom.iris_radius,
+    )
+    m1 = compute_duction_measurement(geom, straight_ahead_ratio=straight_ratio)
+    m2 = compute_duction_measurement(shifted, straight_ahead_ratio=straight_ratio)
+
+    assert math.isclose(m1.score, m2.score, rel_tol=1e-9, abs_tol=1e-9)
+    assert math.isclose(m1.score_raw, m2.score_raw, rel_tol=1e-9, abs_tol=1e-9)
+    assert math.isclose(m1.pupil_rel_pos, m2.pupil_rel_pos, rel_tol=1e-9, abs_tol=1e-9)
+    assert math.isclose(
+        m1.lateral_sclera_ratio, m2.lateral_sclera_ratio, rel_tol=1e-9, abs_tol=1e-9
+    )
+
+
+@given(
+    lat_x=_FINITE_COORD,
+    lat_y=_FINITE_COORD,
+    eye_width=_EYE_WIDTH,
+    angle=_ANGLE,
+    iris_rel=st.floats(min_value=0.05, max_value=0.30, allow_nan=False, allow_infinity=False),
+    pupil_rel=st.floats(min_value=-0.2, max_value=1.2, allow_nan=False, allow_infinity=False),
+    scale=st.floats(min_value=0.1, max_value=20.0, allow_nan=False, allow_infinity=False),
+    straight_ratio=_STRAIGHT_RATIO,
+)
+def test_scale_invariance(
+    lat_x: float,
+    lat_y: float,
+    eye_width: float,
+    angle: float,
+    iris_rel: float,
+    pupil_rel: float,
+    scale: float,
+    straight_ratio: float,
+) -> None:
+    """Uniformly scaling image resolution preserves normalized ratios and scores."""
+    geom = _make_geometry(Point2D(lat_x, lat_y), eye_width, angle, pupil_rel, iris_rel)
+    scaled = EyeGeometry(
+        lateral_canthus=Point2D(geom.lateral_canthus.x * scale, geom.lateral_canthus.y * scale),
+        medial_canthus=Point2D(geom.medial_canthus.x * scale, geom.medial_canthus.y * scale),
+        pupil_center=Point2D(geom.pupil_center.x * scale, geom.pupil_center.y * scale),
+        pupil_radius=geom.pupil_radius * scale,
+        iris_center=Point2D(geom.iris_center.x * scale, geom.iris_center.y * scale),
+        iris_radius=geom.iris_radius * scale,
+    )
+    m1 = compute_duction_measurement(geom, straight_ahead_ratio=straight_ratio)
+    m2 = compute_duction_measurement(scaled, straight_ahead_ratio=straight_ratio)
+
+    assert math.isclose(m1.score, m2.score, rel_tol=1e-9, abs_tol=1e-9)
+    assert math.isclose(m1.score_raw, m2.score_raw, rel_tol=1e-9, abs_tol=1e-9)
+    assert math.isclose(m1.pupil_rel_pos, m2.pupil_rel_pos, rel_tol=1e-9, abs_tol=1e-9)
+    assert math.isclose(m1.eye_width_px * scale, m2.eye_width_px, rel_tol=1e-9, abs_tol=1e-9)
+
+
+@given(
+    lat_x=_FINITE_COORD,
+    lat_y=_FINITE_COORD,
+    eye_width=_EYE_WIDTH,
+    angle=_ANGLE,
+    rot=_ANGLE,
+    iris_rel=st.floats(min_value=0.05, max_value=0.30, allow_nan=False, allow_infinity=False),
+    pupil_rel=st.floats(min_value=-0.2, max_value=1.2, allow_nan=False, allow_infinity=False),
+    straight_ratio=_STRAIGHT_RATIO,
+)
+def test_rotation_invariance(
+    lat_x: float,
+    lat_y: float,
+    eye_width: float,
+    angle: float,
+    rot: float,
+    iris_rel: float,
+    pupil_rel: float,
+    straight_ratio: float,
+) -> None:
+    """Head roll (2D rotation) does not change any computed duction metrics."""
+    geom = _make_geometry(Point2D(lat_x, lat_y), eye_width, angle, pupil_rel, iris_rel)
+    rotated = EyeGeometry(
+        lateral_canthus=_rotate_point(geom.lateral_canthus, rot),
+        medial_canthus=_rotate_point(geom.medial_canthus, rot),
+        pupil_center=_rotate_point(geom.pupil_center, rot),
+        pupil_radius=geom.pupil_radius,
+        iris_center=_rotate_point(geom.iris_center, rot),
+        iris_radius=geom.iris_radius,
+    )
+    m1 = compute_duction_measurement(geom, straight_ahead_ratio=straight_ratio)
+    m2 = compute_duction_measurement(rotated, straight_ahead_ratio=straight_ratio)
+
+    assert math.isclose(m1.score, m2.score, rel_tol=1e-9, abs_tol=1e-9)
+    assert math.isclose(m1.score_raw, m2.score_raw, rel_tol=1e-9, abs_tol=1e-9)
+    assert math.isclose(m1.pupil_rel_pos, m2.pupil_rel_pos, rel_tol=1e-9, abs_tol=1e-9)
+
+
+@given(
+    eye_width=_EYE_WIDTH,
+    angle=_ANGLE,
+    iris_rel=st.floats(min_value=0.05, max_value=0.30, allow_nan=False, allow_infinity=False),
+    straight_ratio=_STRAIGHT_RATIO,
+)
+def test_boundary_anchors(
+    eye_width: float,
+    angle: float,
+    iris_rel: float,
+    straight_ratio: float,
+) -> None:
+    """Score is 0 when iris touches lateral canthus and 4 when pointing straight forward."""
+    buried = _make_geometry(Point2D(0.0, 0.0), eye_width, angle, iris_rel, iris_rel)
+    straight = _make_geometry(Point2D(0.0, 0.0), eye_width, angle, straight_ratio, iris_rel)
+
+    m_buried = compute_duction_measurement(buried, straight_ahead_ratio=straight_ratio)
+    m_straight = compute_duction_measurement(straight, straight_ahead_ratio=straight_ratio)
+
+    assert math.isclose(m_buried.score, 0.0, abs_tol=1e-9)
+    assert math.isclose(m_buried.score_raw, 0.0, abs_tol=1e-9)
+    assert math.isclose(m_buried.lateral_sclera_px, 0.0, abs_tol=1e-9)
+
+    assert math.isclose(m_straight.score, 4.0, abs_tol=1e-9)
+    assert math.isclose(m_straight.score_raw, 4.0, abs_tol=1e-9)
+
+
+@given(
+    eye_width=_EYE_WIDTH,
+    iris_rel=st.floats(min_value=0.05, max_value=0.30, allow_nan=False, allow_infinity=False),
+    p1=st.floats(min_value=-0.1, max_value=0.9, allow_nan=False, allow_infinity=False),
+    dp=st.floats(min_value=1e-4, max_value=0.5, allow_nan=False, allow_infinity=False),
+    straight_ratio=_STRAIGHT_RATIO,
+)
+def test_monotonicity_and_bounds(
+    eye_width: float,
+    iris_rel: float,
+    p1: float,
+    dp: float,
+    straight_ratio: float,
+) -> None:
+    """Moving pupil away from lateral canthus strictly increases score_raw and stays in [0, 4]."""
+    g1 = _make_geometry(Point2D(0.0, 0.0), eye_width, 0.0, p1, iris_rel)
+    g2 = _make_geometry(Point2D(0.0, 0.0), eye_width, 0.0, p1 + dp, iris_rel)
+
+    m1 = compute_duction_measurement(g1, straight_ahead_ratio=straight_ratio)
+    m2 = compute_duction_measurement(g2, straight_ahead_ratio=straight_ratio)
+
+    assert m1.score_raw < m2.score_raw
+    assert 0.0 <= m1.score <= m2.score <= 4.0
+
+
+def test_invalid_geometry_raises() -> None:
+    """Invalid eye parameters raise ValueError."""
+    same_corner = EyeGeometry(
+        lateral_canthus=Point2D(10.0, 10.0),
+        medial_canthus=Point2D(10.0, 10.0),
+        pupil_center=Point2D(10.0, 10.0),
+        pupil_radius=5.0,
+        iris_center=Point2D(10.0, 10.0),
+        iris_radius=15.0,
+    )
+    with pytest.raises(ValueError, match="distinct"):
+        compute_duction_measurement(same_corner)
+
+    oversized_iris = EyeGeometry(
+        lateral_canthus=Point2D(0.0, 0.0),
+        medial_canthus=Point2D(100.0, 0.0),
+        pupil_center=Point2D(50.0, 0.0),
+        pupil_radius=10.0,
+        iris_center=Point2D(50.0, 0.0),
+        iris_radius=55.0,
+    )
+    with pytest.raises(ValueError, match="zero anchor"):
+        compute_duction_measurement(oversized_iris)
+
+
+@given(
+    eye_width=_EYE_WIDTH,
+    buried_pos=st.floats(min_value=0.05, max_value=0.20, allow_nan=False, allow_infinity=False),
+    straight_pos=st.floats(min_value=0.35, max_value=0.60, allow_nan=False, allow_infinity=False),
+    straight_sclera=st.floats(
+        min_value=0.10, max_value=0.35, allow_nan=False, allow_infinity=False
+    ),
+)
+def test_calibration_anchor_properties(
+    eye_width: float,
+    buried_pos: float,
+    straight_pos: float,
+    straight_sclera: float,
+) -> None:
+    """Calibrated pupil_score hits 0 at buried_pos and 4 at straight_pos."""
+    cal = Calibration(
+        straight_ahead_ratio=straight_pos,
+        straight_sclera_ratio=straight_sclera,
+        buried_pupil_ratio=buried_pos,
+    )
+    g_buried = _make_geometry(Point2D(0.0, 0.0), eye_width, 0.0, buried_pos, 0.18)
+    g_straight = _make_geometry(Point2D(0.0, 0.0), eye_width, 0.0, straight_pos, 0.18)
+
+    m_buried = compute_duction_measurement(g_buried, calibration=cal)
+    m_straight = compute_duction_measurement(g_straight, calibration=cal)
+
+    assert math.isclose(m_buried.score, 0.0, abs_tol=1e-9)
+    assert math.isclose(m_buried.score_raw, 0.0, abs_tol=1e-9)
+    assert math.isclose(m_straight.score, 4.0, abs_tol=1e-9)
+    assert math.isclose(m_straight.score_raw, 4.0, abs_tol=1e-9)
