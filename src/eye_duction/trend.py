@@ -157,7 +157,9 @@ class LinearTrend:
             earliest_days = x1 if abs(x1) <= _MAX_FORECAST_DAYS else None
             latest_days = x2 if abs(x2) <= _MAX_FORECAST_DAYS else None
         else:
-            # Upper confidence bound curves upward (never reaches 0); find lower-bound crossing.
+            # When a_coef <= 0 the slope is not significant at this confidence level, so the
+            # exact Fieller set is two rays (-inf, x_left] U [x_right, +inf) and the upper
+            # confidence bound never reaches 0. Report the lower-bound crossing (upper open).
             candidates: list[float] = []
             if abs(a_coef) <= 1e-15:
                 if abs(b_coef) > 1e-15:

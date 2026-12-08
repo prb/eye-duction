@@ -15,6 +15,7 @@ import numpy as np
 from eye_duction.trend import LinearTrend, ZeroCrossingForecast, fit_linear_trend
 
 DEFAULT_FORECAST_DAYS = 5.0
+INNER_CONFIDENCE = 0.68
 _SECONDS_PER_DAY = 86_400.0
 
 
@@ -22,9 +23,21 @@ def _fmt_date(dt: datetime, *, include_year: bool = True) -> str:
     return dt.strftime("%b %d, %Y") if include_year else dt.strftime("%b %d")
 
 
-def format_forecast_text(forecast: ZeroCrossingForecast | None, *, has_uncertainty: bool) -> str:
+def _fmt_slope(slope: float) -> str:
+    clean = 0.0 if slope == 0.0 else slope
+    return f"{clean:+.3g}/day"
+
+
+def format_forecast_text(
+    forecast: ZeroCrossingForecast | None,
+    *,
+    has_uncertainty: bool,
+    slope: float | None = None,
+) -> str:
     """Format the projected 0.0 crossing date and confidence interval for plot/CLI display."""
     if forecast is None or forecast.projected_date is None:
+        if slope is not None and slope < 0.0:
+            return "Projected 0.0: >100 years (near-flat trend)"
         return "Projected 0.0: N/A (non-decreasing trend)"
 
     proj_str = _fmt_date(forecast.projected_date, include_year=True)
@@ -57,14 +70,18 @@ def format_trend_summary(
     if trend is None:
         return "Need >=2 dated measurements to compute linear trend"
 
-    slope_str = f"{trend.slope:+.3f}/day"
+    slope_str = _fmt_slope(trend.slope)
     if trend.has_uncertainty:
         fit_part = f"Linear trend: {slope_str} (R^2 = {trend.r_squared:.2f}, n={trend.n})"
     else:
         fit_part = f"Linear trend: {slope_str} (n={trend.n})"
 
     forecast = trend.forecast_zero(confidence=confidence)
-    forecast_part = format_forecast_text(forecast, has_uncertainty=trend.has_uncertainty)
+    forecast_part = format_forecast_text(
+        forecast,
+        has_uncertainty=trend.has_uncertainty,
+        slope=trend.slope,
+    )
     return f"{fit_part}  |  {forecast_part}"
 
 
@@ -77,6 +94,7 @@ def plot_timeline(
     forecast_days: float = DEFAULT_FORECAST_DAYS,
     trend_window_days: float | None = None,
     confidence: float = 0.95,
+    precomputed_trend: LinearTrend | None = None,
 ) -> LinearTrend | None:
     """Render the time-series plot with linear trend line and hurricane uncertainty cone.
 
@@ -108,10 +126,14 @@ def plot_timeline(
 
     trend: LinearTrend | None = None
     if include_trend:
-        trend = fit_linear_trend(
-            ordered_ts,
-            ordered_scores,
-            trend_window_days=trend_window_days,
+        trend = (
+            precomputed_trend
+            if precomputed_trend is not None
+            else fit_linear_trend(
+                ordered_ts,
+                ordered_scores,
+                trend_window_days=trend_window_days,
+            )
         )
 
     fig, ax = plt.subplots(figsize=(9, 5.2), dpi=150)
@@ -131,8 +153,11 @@ def plot_timeline(
 
         if trend.has_uncertainty:
             outer_band = trend.evaluate_band(grid_trend.tolist(), confidence=confidence)
-            inner_conf = min(0.68, confidence * 0.75)
-            inner_band = trend.evaluate_band(grid_trend.tolist(), confidence=inner_conf)
+            inner_band = (
+                trend.evaluate_band(grid_trend.tolist(), confidence=INNER_CONFIDENCE)
+                if confidence > INNER_CONFIDENCE
+                else None
+            )
 
             if outer_band is not None:
                 lo_out = np.clip(outer_band.lower, 0.0, 4.0)
@@ -143,7 +168,7 @@ def plot_timeline(
                     hi_out,
                     color="#1f77b4",
                     alpha=0.14,
-                    label=f"{round(confidence * 100)}% trend CI cone",
+                    label=f"{round(confidence * 100)}% CI of trend line",
                     zorder=2,
                 )
                 ax.plot(
@@ -172,7 +197,7 @@ def plot_timeline(
                     hi_in,
                     color="#1f77b4",
                     alpha=0.26,
-                    label=f"{round(inner_conf * 100)}% trend CI cone",
+                    label=f"{round(INNER_CONFIDENCE * 100)}% CI of trend line",
                     zorder=3,
                 )
 

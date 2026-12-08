@@ -55,7 +55,7 @@ This writes:
 
 - `output/measurements.csv` — chronological time series (`timestamp`, `score`, `score_raw`, `pupil_rel_pos`, `conjunctiva_score`, `lateral_sclera_px`, `eye_width_px`, `iris_radius_px`, refinement flags)
 - `output/overlays/<name>_overlay.png` — zoomed eye crops with a calibrated **`0`–`4` ruler** along the eye axis and a red drop-line from the pupil center for quick visual verification
-- `output/timeline.png` — optional calendar-axis time-series chart when `--plot` is provided, including an OLS linear trend line, nested 68%/95% uncertainty cones over a short right-hand forecast margin (`--forecast-days`, default `5`), $R^2$, and projected `0.0` date with confidence interval (optional `--trend-window DAYS` or `--no-trend`)
+- `output/timeline.png` — optional calendar-axis time-series chart when `--plot` is provided, including an OLS linear trend line, nested 68%/95% confidence cones for the trend line over a short right-hand forecast margin (`--forecast-days`, default `5`), $R^2$, and projected `0.0` date with confidence interval (optional `--trend-window DAYS` or `--no-trend`)
 
 ### Calibration
 

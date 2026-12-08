@@ -8,6 +8,7 @@ os.environ.setdefault("MPLCONFIGDIR", "/tmp/eye-duction-mpl")
 
 import argparse
 import csv
+import math
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -269,6 +270,26 @@ def write_csv(records: Sequence[TimeSeriesRecord], output_path: Path) -> None:
             )
 
 
+def _positive_float(raw: str) -> float:
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid float value: {raw!r}") from exc
+    if not math.isfinite(value) or value <= 0.0:
+        raise argparse.ArgumentTypeError(f"value must be positive, got {raw!r}")
+    return value
+
+
+def _non_negative_float(raw: str) -> float:
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid float value: {raw!r}") from exc
+    if not math.isfinite(value) or value < 0.0:
+        raise argparse.ArgumentTypeError(f"value must be non-negative, got {raw!r}")
+    return value
+
+
 def write_timeline_plot(
     records: Sequence[TimeSeriesRecord],
     plot_path: Path,
@@ -276,6 +297,7 @@ def write_timeline_plot(
     include_trend: bool = True,
     forecast_days: float = DEFAULT_FORECAST_DAYS,
     trend_window_days: float | None = None,
+    precomputed_trend: LinearTrend | None = None,
 ) -> bool:
     """Plot the pupil-axial duction score time series with optional trend & hurricane cone."""
     valid = [r for r in records if r.status == "ok" and r.score is not None]
@@ -291,6 +313,7 @@ def write_timeline_plot(
         include_trend=include_trend,
         forecast_days=forecast_days,
         trend_window_days=trend_window_days,
+        precomputed_trend=precomputed_trend,
     )
     return True
 
@@ -383,7 +406,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--forecast-days",
-        type=float,
+        type=_non_negative_float,
         default=DEFAULT_FORECAST_DAYS,
         help=(
             "Number of days to extend the trend cone past the latest measurement "
@@ -392,7 +415,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--trend-window",
-        type=float,
+        type=_positive_float,
         default=None,
         help="Optional trailing window in days for linear trend fitting (default: all data)",
     )
@@ -491,6 +514,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     write_csv(records, args.output)
     _print_summary(records, calibration, straight_ref, other_ref)
 
+    trend: LinearTrend | None = None
     if not args.no_trend:
         trend = _compute_records_trend(records, trend_window_days=args.trend_window)
         if trend is not None:
@@ -506,6 +530,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         include_trend=not args.no_trend,
         forecast_days=args.forecast_days,
         trend_window_days=args.trend_window,
+        precomputed_trend=trend,
     ):
         print(f"Saved timeline chart to {args.plot}")
 

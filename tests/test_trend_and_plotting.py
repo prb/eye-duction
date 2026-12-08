@@ -10,6 +10,7 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
+from eye_duction.cli import build_parser
 from eye_duction.plotting import format_trend_summary, plot_timeline
 from eye_duction.trend import fit_linear_trend, student_t_critical
 
@@ -247,3 +248,37 @@ def test_plot_timeline_renders_all_regimes(tmp_path: Path) -> None:
     p_no_trend = tmp_path / "no_trend.png"
     assert plot_timeline(ts_multi, scores, p_no_trend, include_trend=False) is None
     assert p_no_trend.is_file() and p_no_trend.stat().st_size > 1000
+
+
+def test_near_flat_negative_slope_formats_accurately() -> None:
+    """Very small negative slopes show real sig-figs and >100 years rather than non-decreasing."""
+    timestamps = [_BASE_DT + timedelta(days=i) for i in range(4)]
+    trend = fit_linear_trend(timestamps, [2.0, 2.0, 2.0, 1.9999])
+    assert trend is not None and trend.slope < 0.0
+    assert trend.forecast_zero() is None
+
+    summary = format_trend_summary(trend)
+    assert "-0.000/day" not in summary
+    assert "non-decreasing" not in summary
+    assert ">100 years" in summary
+    assert "-3e-05/day" in summary
+
+
+@pytest.mark.parametrize(
+    "bad_args",
+    [
+        ["--trend-window", "0"],
+        ["--trend-window", "-5"],
+        ["--trend-window", "nan"],
+        ["--trend-window", "inf"],
+        ["--forecast-days", "-1"],
+        ["--forecast-days", "nan"],
+        ["--forecast-days", "inf"],
+    ],
+)
+def test_cli_rejects_invalid_trend_and_forecast_args(bad_args: list[str]) -> None:
+    """Invalid --trend-window and --forecast-days fail fast in argparse with exit code 2."""
+    parser = build_parser()
+    with pytest.raises(SystemExit) as exc_info:
+        parser.parse_args(bad_args)
+    assert exc_info.value.code == 2
