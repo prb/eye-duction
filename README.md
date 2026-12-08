@@ -1,9 +1,16 @@
 # eye-duction
 
+> [!IMPORTANT]
+> **Not a medical device:** The author is not a doctor or medical professional, and this software is not a medical device. It is an experimental tool for personal tracking only and is not intended for diagnosis, treatment, or clinical decision-making. Always consult a qualified medical or eye-care professional with any questions about eye movement or vision.
+
 Track right-eye horizontal abduction (duction) over time from daily selfie photos, producing a chronologically ordered time series on a **0.0 to 4.0** scale:
 
 - **`0.0`** — iris fully buried on the person's right (lateral canthus)
 - **`4.0`** — eye pointing straight forward
+
+![Example verification overlay showing the detected canthi, pupil, iris, and calibrated 0-4 axial ruler](docs/example_overlay.png)
+
+*Example verification overlay: blue and magenta dots mark the lateral and medial canthi, the white axis connects them, the yellow ruler marks the calibrated `0`–`4` range, and the red drop-line projects the pupil center onto the ruler.*
 
 ## How It Works
 
