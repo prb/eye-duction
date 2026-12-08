@@ -8,6 +8,7 @@ os.environ.setdefault("MPLCONFIGDIR", "/tmp/eye-duction-mpl")
 
 import argparse
 import csv
+import math
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -31,6 +32,12 @@ from eye_duction.metadata import (
     extract_capture_timestamp,
     list_image_files,
 )
+from eye_duction.plotting import (
+    DEFAULT_FORECAST_DAYS,
+    format_trend_summary,
+    plot_timeline,
+)
+from eye_duction.trend import LinearTrend, fit_linear_trend
 
 
 @dataclass(frozen=True)
@@ -263,42 +270,65 @@ def write_csv(records: Sequence[TimeSeriesRecord], output_path: Path) -> None:
             )
 
 
-def write_timeline_plot(records: Sequence[TimeSeriesRecord], plot_path: Path) -> bool:
-    """Plot the pupil-axial duction score time series to an image file."""
+def _positive_float(raw: str) -> float:
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid float value: {raw!r}") from exc
+    if not math.isfinite(value) or value <= 0.0:
+        raise argparse.ArgumentTypeError(f"value must be positive, got {raw!r}")
+    return value
+
+
+def _non_negative_float(raw: str) -> float:
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid float value: {raw!r}") from exc
+    if not math.isfinite(value) or value < 0.0:
+        raise argparse.ArgumentTypeError(f"value must be non-negative, got {raw!r}")
+    return value
+
+
+def write_timeline_plot(
+    records: Sequence[TimeSeriesRecord],
+    plot_path: Path,
+    *,
+    include_trend: bool = True,
+    forecast_days: float = DEFAULT_FORECAST_DAYS,
+    trend_window_days: float | None = None,
+    precomputed_trend: LinearTrend | None = None,
+) -> bool:
+    """Plot the pupil-axial duction score time series with optional trend & hurricane cone."""
     valid = [r for r in records if r.status == "ok" and r.score is not None]
     if not valid:
         return False
 
-    import matplotlib
-
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    from matplotlib.ticker import FuncFormatter
-
     times = [r.timestamp for r in valid]
     scores = [r.score for r in valid if r.score is not None]
-    x_positions = list(range(len(times)))
-    labels = [t.strftime("%Y-%m-%d\n%H:%M") for t in times]
-
-    fig, ax = plt.subplots(figsize=(8, 4.5), dpi=150)
-    ax.plot(x_positions, scores, marker="o", linewidth=2, markersize=6, color="#1f77b4")
-    ax.set_ylim(-0.2, 4.2)
-    ax.set_yticks([0, 1, 2, 3, 4])
-    ax.set_xticks(x_positions)
-    ax.xaxis.set_major_formatter(
-        FuncFormatter(lambda val, _pos: labels[round(val)] if 0 <= round(val) < len(labels) else "")
+    plot_timeline(
+        times,
+        scores,
+        plot_path,
+        include_trend=include_trend,
+        forecast_days=forecast_days,
+        trend_window_days=trend_window_days,
+        precomputed_trend=precomputed_trend,
     )
-    ax.set_ylabel("Right Eye Duction Score (0 = buried, 4 = straight)")
-    ax.set_xlabel("Capture Timestamp")
-    ax.set_title("Right Eye Pupil Axial Position Time Series")
-    ax.grid(True, linestyle="--", alpha=0.4)
-    fig.autofmt_xdate()
-    fig.tight_layout()
-
-    plot_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(plot_path)
-    plt.close(fig)
     return True
+
+
+def _compute_records_trend(
+    records: Sequence[TimeSeriesRecord],
+    *,
+    trend_window_days: float | None = None,
+) -> LinearTrend | None:
+    valid = [r for r in records if r.status == "ok" and r.score is not None]
+    if len(valid) < 2:
+        return None
+    times = [r.timestamp for r in valid]
+    scores = [r.score for r in valid if r.score is not None]
+    return fit_linear_trend(times, scores, trend_window_days=trend_window_days)
 
 
 def _print_summary(
@@ -373,6 +403,26 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Optional path to save a time-series chart (e.g. output/timeline.png)",
+    )
+    parser.add_argument(
+        "--forecast-days",
+        type=_non_negative_float,
+        default=DEFAULT_FORECAST_DAYS,
+        help=(
+            "Number of days to extend the trend cone past the latest measurement "
+            f"(default: {DEFAULT_FORECAST_DAYS})"
+        ),
+    )
+    parser.add_argument(
+        "--trend-window",
+        type=_positive_float,
+        default=None,
+        help="Optional trailing window in days for linear trend fitting (default: all data)",
+    )
+    parser.add_argument(
+        "--no-trend",
+        action="store_true",
+        help="Disable linear trend line and uncertainty cone on the timeline chart",
     )
     parser.add_argument(
         "--reference-dir",
@@ -463,11 +513,25 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     write_csv(records, args.output)
     _print_summary(records, calibration, straight_ref, other_ref)
+
+    trend: LinearTrend | None = None
+    if not args.no_trend:
+        trend = _compute_records_trend(records, trend_window_days=args.trend_window)
+        if trend is not None:
+            print(f"\n{format_trend_summary(trend)}")
+
     print(f"\nWrote {len(records)} row(s) to {args.output}")
     if overlay_dir is not None:
         print(f"Saved verification overlay(s) to {overlay_dir}")
 
-    if args.plot is not None and write_timeline_plot(records, args.plot):
+    if args.plot is not None and write_timeline_plot(
+        records,
+        args.plot,
+        include_trend=not args.no_trend,
+        forecast_days=args.forecast_days,
+        trend_window_days=args.trend_window,
+        precomputed_trend=trend,
+    ):
         print(f"Saved timeline chart to {args.plot}")
 
     return 0

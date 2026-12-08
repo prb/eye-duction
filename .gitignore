@@ -8,4 +8,5 @@ output/
 models/
 images/
 reference/
+.worktrees/
 .DS_Store
