@@ -58,6 +58,10 @@ class TimeSeriesRecord:
     lateral_sclera_area_ratio: float | None
     eye_width_px: float | None
     iris_radius_px: float | None
+    head_yaw_deg: float | None
+    head_pitch_deg: float | None
+    head_roll_deg: float | None
+    full_face: bool | None
     pupil_refined: bool | None
     iris_refined: bool | None
     lateral_canthus_refined: bool | None
@@ -78,6 +82,10 @@ CSV_COLUMNS: tuple[str, ...] = (
     "lateral_sclera_area_ratio",
     "eye_width_px",
     "iris_radius_px",
+    "head_yaw_deg",
+    "head_pitch_deg",
+    "head_roll_deg",
+    "full_face",
     "pupil_refined",
     "iris_refined",
     "lateral_canthus_refined",
@@ -145,9 +153,12 @@ def process_directory(
     buried_pupil_ratio: float | None = None,
     straight_ref_path: Path | None = None,
     other_eye_ref_path: Path | None = None,
+    max_yaw_deg: float | None = None,
     mirrored: bool = False,
 ) -> tuple[list[TimeSeriesRecord], Calibration]:
     """Process all supported images in input_dir sorted chronologically."""
+    if max_yaw_deg is not None and (not math.isfinite(max_yaw_deg) or max_yaw_deg <= 0.0):
+        raise ValueError("max_yaw_deg must be positive")
     image_paths = list_image_files(input_dir)
     stamped: list[tuple[Path, CaptureTimestamp]] = [
         (path, extract_capture_timestamp(path)) for path in image_paths
@@ -180,12 +191,22 @@ def process_directory(
                 rgb = load_image_rgb(path, mirrored=mirrored)
                 result: EyeDetectionResult = detector.detect_rgb(rgb, calibration=calibration)
                 meas = result.measurement
+                pose = result.head_pose
+
+                status = "ok"
+                err_msg = ""
+                if max_yaw_deg is not None and pose is not None and abs(pose.yaw_deg) > max_yaw_deg:
+                    status = "excluded_yaw"
+                    err_msg = (
+                        f"head yaw {pose.yaw_deg:+.1f} deg exceeds --max-yaw {max_yaw_deg:.1f}"
+                    )
 
                 if overlay_dir is not None:
                     overlay_bgr = render_debug_overlay(
                         rgb,
                         result,
                         calibration=calibration,
+                        max_yaw_deg=max_yaw_deg,
                         label=f"{path.name} ({cap_ts.timestamp.strftime('%Y-%m-%d %H:%M')})",
                     )
                     overlay_path = overlay_dir / f"{path.stem}_overlay.png"
@@ -196,8 +217,8 @@ def process_directory(
                         timestamp=cap_ts.timestamp,
                         timestamp_source=cap_ts.source,
                         filename=path.name,
-                        status="ok",
-                        error="",
+                        status=status,
+                        error=err_msg,
                         score=meas.score,
                         score_raw=meas.score_raw,
                         pupil_rel_pos=meas.pupil_rel_pos,
@@ -207,6 +228,10 @@ def process_directory(
                         lateral_sclera_area_ratio=result.lateral_sclera_area_ratio,
                         eye_width_px=meas.eye_width_px,
                         iris_radius_px=meas.iris_radius_px,
+                        head_yaw_deg=pose.yaw_deg if pose is not None else None,
+                        head_pitch_deg=pose.pitch_deg if pose is not None else None,
+                        head_roll_deg=pose.roll_deg if pose is not None else None,
+                        full_face=result.full_face,
                         pupil_refined=result.pupil_refined,
                         iris_refined=result.iris_refined,
                         lateral_canthus_refined=result.lateral_canthus_refined,
@@ -230,6 +255,10 @@ def process_directory(
                         lateral_sclera_area_ratio=None,
                         eye_width_px=None,
                         iris_radius_px=None,
+                        head_yaw_deg=None,
+                        head_pitch_deg=None,
+                        head_roll_deg=None,
+                        full_face=None,
                         pupil_refined=None,
                         iris_refined=None,
                         lateral_canthus_refined=None,
@@ -261,6 +290,10 @@ def write_csv(records: Sequence[TimeSeriesRecord], output_path: Path) -> None:
                     _fmt_float(rec.lateral_sclera_area_ratio, 4),
                     _fmt_float(rec.eye_width_px, 2),
                     _fmt_float(rec.iris_radius_px, 2),
+                    _fmt_float(rec.head_yaw_deg, 2),
+                    _fmt_float(rec.head_pitch_deg, 2),
+                    _fmt_float(rec.head_roll_deg, 2),
+                    _fmt_bool(rec.full_face),
                     _fmt_bool(rec.pupil_refined),
                     _fmt_bool(rec.iris_refined),
                     _fmt_bool(rec.lateral_canthus_refined),
@@ -347,7 +380,7 @@ def _print_summary(
 
     header = (
         f"{'Timestamp':<26} {'File':<16} {'Score':>6} {'Raw':>6} "
-        f"{'Pupil%':>7} {'Gap(px)':>8} {'Status':<8}"
+        f"{'Pupil%':>7} {'Yaw':>7} {'Gap(px)':>8} {'Status':<12}"
     )
     print(header)
     print("-" * len(header))
@@ -356,11 +389,17 @@ def _print_summary(
         score_s = f"{rec.score:.2f}" if rec.score is not None else "-"
         raw_s = f"{rec.score_raw:.2f}" if rec.score_raw is not None else "-"
         pos_s = f"{rec.pupil_rel_pos * 100:.1f}%" if rec.pupil_rel_pos is not None else "-"
+        yaw_s = f"{rec.head_yaw_deg:+.1f}d" if rec.head_yaw_deg is not None else "-"
         gap_s = f"{rec.lateral_sclera_px:.1f}" if rec.lateral_sclera_px is not None else "-"
-        status_s = rec.status if rec.status == "ok" else f"ERR: {rec.error}"
+        if rec.status == "ok":
+            status_s = "ok"
+        elif rec.status == "excluded_yaw":
+            status_s = "excluded_yaw"
+        else:
+            status_s = f"ERR: {rec.error}"
         print(
             f"{ts_str:<26} {rec.filename:<16} {score_s:>6} {raw_s:>6} "
-            f"{pos_s:>7} {gap_s:>8} {status_s}"
+            f"{pos_s:>7} {yaw_s:>7} {gap_s:>8} {status_s}"
         )
 
 
@@ -423,6 +462,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-trend",
         action="store_true",
         help="Disable linear trend line and uncertainty cone on the timeline chart",
+    )
+    parser.add_argument(
+        "--max-yaw",
+        type=_positive_float,
+        default=None,
+        help=(
+            "Optional max allowed absolute head yaw in degrees; photos exceeding this are "
+            "marked excluded_yaw in CSV and omitted from the trend and timeline chart"
+        ),
     )
     parser.add_argument(
         "--reference-dir",
@@ -501,6 +549,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             buried_pupil_ratio=args.buried_pos,
             straight_ref_path=straight_ref,
             other_eye_ref_path=other_ref,
+            max_yaw_deg=args.max_yaw,
             mirrored=args.mirrored,
         )
     except FileNotFoundError as exc:

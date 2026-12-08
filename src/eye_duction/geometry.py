@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 MAX_SCORE = 4.0
@@ -16,6 +17,52 @@ class Point2D:
 
     x: float
     y: float
+
+
+@dataclass(frozen=True)
+class HeadPose:
+    """3D head orientation in degrees extracted from a facial transformation matrix."""
+
+    yaw_deg: float  # left-right head turn (0 = facing camera straight on)
+    pitch_deg: float  # up-down head tilt
+    roll_deg: float  # clockwise/counter-clockwise head tilt
+
+
+def extract_head_pose_euler(matrix: Sequence[Sequence[float]]) -> HeadPose:
+    """Extract ZYX Euler angles (yaw, pitch, roll in degrees) from a 3x3 or 4x4 transform.
+
+    Columns of the upper-left 3x3 rotation block are normalized before decomposition so
+    uniform scaling in an affine 4x4 matrix does not distort the angles.
+    """
+    if len(matrix) < 3 or any(len(row) < 3 for row in matrix[:3]):
+        raise ValueError("transformation matrix must be at least 3x3")
+
+    cols: list[tuple[float, float, float]] = []
+    for col_idx in range(3):
+        c0 = float(matrix[0][col_idx])
+        c1 = float(matrix[1][col_idx])
+        c2 = float(matrix[2][col_idx])
+        if not (math.isfinite(c0) and math.isfinite(c1) and math.isfinite(c2)):
+            raise ValueError("transformation matrix contains non-finite values")
+        norm = math.sqrt(c0 * c0 + c1 * c1 + c2 * c2)
+        if norm <= 1e-12:
+            raise ValueError("transformation matrix rotation block is degenerate")
+        cols.append((c0 / norm, c1 / norm, c2 / norm))
+
+    r00, r10, r20 = cols[0]
+    _r01, r11, r21 = cols[1]
+    _r02, r12, r22 = cols[2]
+
+    sy = math.hypot(r00, r10)
+    yaw = math.degrees(math.atan2(-r20, sy))
+    if sy > 1e-6:
+        pitch = math.degrees(math.atan2(r21, r22))
+        roll = math.degrees(math.atan2(r10, r00))
+    else:
+        pitch = math.degrees(math.atan2(-r12, r11))
+        roll = 0.0
+
+    return HeadPose(yaw_deg=yaw, pitch_deg=pitch, roll_deg=roll)
 
 
 @dataclass(frozen=True)

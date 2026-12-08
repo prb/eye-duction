@@ -13,8 +13,10 @@ from eye_duction.geometry import (
     Calibration,
     DuctionMeasurement,
     EyeGeometry,
+    HeadPose,
     Point2D,
     compute_duction_measurement,
+    extract_head_pose_euler,
 )
 from eye_duction.metadata import (
     CaptureTimestamp,
@@ -45,6 +47,7 @@ __all__ = [
     "DuctionMeasurement",
     "EyeDetectionResult",
     "EyeGeometry",
+    "HeadPose",
     "LinearTrend",
     "Point2D",
     "RightEyeDetector",
@@ -52,6 +55,7 @@ __all__ = [
     "calibrate_from_references",
     "compute_duction_measurement",
     "extract_capture_timestamp",
+    "extract_head_pose_euler",
     "fit_linear_trend",
     "format_forecast_text",
     "format_trend_summary",

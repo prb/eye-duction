@@ -53,8 +53,8 @@ uv run eye-duction tests/fixtures --reference-dir tests/fixtures --plot output/t
 
 This writes:
 
-- `output/measurements.csv` — chronological time series (`timestamp`, `score`, `score_raw`, `pupil_rel_pos`, `conjunctiva_score`, `lateral_sclera_px`, `eye_width_px`, `iris_radius_px`, refinement flags)
-- `output/overlays/<name>_overlay.png` — zoomed eye crops with a calibrated **`0`–`4` ruler** along the eye axis and a red drop-line from the pupil center for quick visual verification
+- `output/measurements.csv` — chronological time series (`timestamp`, `score`, `score_raw`, `pupil_rel_pos`, `conjunctiva_score`, `lateral_sclera_px`, `eye_width_px`, `iris_radius_px`, `head_yaw_deg`, `head_pitch_deg`, `head_roll_deg`, `full_face`, refinement flags)
+- `output/overlays/<name>_overlay.png` — zoomed eye crops with a calibrated **`0`–`4` ruler** along the eye axis, a red drop-line from the pupil center, and detected head yaw for quick visual verification
 - `output/timeline.png` — optional calendar-axis time-series chart when `--plot` is provided, including an OLS linear trend line, nested 68%/95% confidence cones for the trend line over a short right-hand forecast margin (`--forecast-days`, default `5`), $R^2$, and projected `0.0` date with confidence interval (optional `--trend-window DAYS` or `--no-trend`)
 
 ### Calibration
@@ -79,11 +79,19 @@ uv run eye-duction images \
   --buried-pos 0.110 \
   --straight-ahead-pos 0.407
 
+# Exclude photos with head turn exceeding 5 degrees from the trend and chart
+uv run eye-duction images --max-yaw 5 --plot output/timeline.png
+
 # If your camera saves horizontally mirrored selfies
 uv run eye-duction images --mirrored
 ```
 
 Run `uv run eye-duction --help` for all options.
+
+### Photo Capture Tips
+
+- **Keep your full face in frame** (both eyes visible, like `tests/fixtures/STRAIGHT.png` and `OTHER_EYE.png`). Full-face framing gives both more accurate canthus detection and `< 1°` head-yaw precision compared to tight single-eye close-ups.
+- **Face the camera straight on** rather than turning your head toward the direction of gaze; use `head_yaw_deg` in the CSV (or `--max-yaw`) to spot or filter off-axis shots.
 
 ## Development
 

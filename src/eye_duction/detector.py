@@ -23,8 +23,10 @@ from eye_duction.geometry import (
     Calibration,
     DuctionMeasurement,
     EyeGeometry,
+    HeadPose,
     Point2D,
     compute_duction_measurement,
+    extract_head_pose_euler,
 )
 
 register_heif_opener()
@@ -58,6 +60,7 @@ class EyeDetectionResult:
     lateral_canthus_refined: bool
     medial_canthus_refined: bool
     full_face: bool
+    head_pose: HeadPose | None
     lateral_sclera_area_ratio: float
     roi_bounds: tuple[int, int, int, int]  # (x0, y0, x1, y1) in original image coords
     fissure_mask_roi: NDArray[np.uint8] | None
@@ -399,6 +402,7 @@ class RightEyeDetector:
             num_faces=1,
             min_face_detection_confidence=0.1,
             min_face_presence_confidence=0.1,
+            output_facial_transformation_matrixes=True,
         )
         self._landmarker = mp.tasks.vision.FaceLandmarker.create_from_options(options)
 
@@ -414,7 +418,7 @@ class RightEyeDetector:
 
     def _detect_coarse_landmarks(
         self, rgb: NDArray[np.uint8]
-    ) -> tuple[Point2D, Point2D, Point2D, float, bool]:
+    ) -> tuple[Point2D, Point2D, Point2D, float, bool, HeadPose | None]:
         """Run MediaPipe FaceLandmarker with padding fallback for tightly cropped selfies."""
         h, w = rgb.shape[:2]
         attempts: tuple[tuple[int, int, int, int], ...] = (
@@ -464,7 +468,13 @@ class RightEyeDetector:
                 )
                 for idx in _MP_RIGHT_IRIS_RING
             ]
-            return lat, med, iris_c, float(np.mean(radii)), full_face
+
+            head_pose: HeadPose | None = None
+            if result.facial_transformation_matrixes:
+                mat = np.asarray(result.facial_transformation_matrixes[0], dtype=np.float64)
+                head_pose = extract_head_pose_euler(mat.tolist())
+
+            return lat, med, iris_c, float(np.mean(radii)), full_face, head_pose
 
         raise DetectionError("No face landmarks detected in image")
 
@@ -476,7 +486,9 @@ class RightEyeDetector:
     ) -> EyeDetectionResult:
         """Analyze an RGB image array and return refined eye geometry and duction score."""
         h, w = rgb.shape[:2]
-        mp_lat, mp_med, mp_iris, mp_iris_r, full_face = self._detect_coarse_landmarks(rgb)
+        mp_lat, mp_med, mp_iris, mp_iris_r, full_face, head_pose = self._detect_coarse_landmarks(
+            rgb
+        )
         mp_eye_width = math.hypot(mp_med.x - mp_lat.x, mp_med.y - mp_lat.y)
         if mp_eye_width < 15.0:
             raise DetectionError(f"Detected eye width too small ({mp_eye_width:.1f} px)")
@@ -552,6 +564,7 @@ class RightEyeDetector:
             lateral_canthus_refined=lat_refined,
             medial_canthus_refined=med_refined,
             full_face=full_face,
+            head_pose=head_pose,
             lateral_sclera_area_ratio=lateral_sclera_area_ratio,
             roi_bounds=(x0, y0, x1, y1),
             fissure_mask_roi=fissure_mask,
@@ -614,6 +627,7 @@ def render_debug_overlay(
     result: EyeDetectionResult,
     *,
     calibration: Calibration | None = None,
+    max_yaw_deg: float | None = None,
     label: str = "",
 ) -> NDArray[np.uint8]:
     """Render a zoomed verification image (BGR) with axial 0-4 ruler ticks and pupil projection."""
@@ -711,21 +725,30 @@ def render_debug_overlay(
     canvas[:banner_h, :] = (28, 28, 28)
     canvas[banner_h:, :] = crop_bgr
 
+    yaw_part = ""
+    yaw_excluded = False
+    if result.head_pose is not None:
+        yaw_deg = result.head_pose.yaw_deg
+        yaw_excluded = max_yaw_deg is not None and abs(yaw_deg) > max_yaw_deg
+        flag = f" [EXCLUDED >{max_yaw_deg:.1f}]" if yaw_excluded and max_yaw_deg is not None else ""
+        yaw_part = f"  |  Yaw: {yaw_deg:+.1f} deg{flag}"
+
     line1 = (
         f"Score: {meas.score:.2f} / 4.00 (raw {meas.score_raw:.2f})  |  "
         f"Pupil axial pos: {meas.pupil_rel_pos * 100:.1f}%"
     )
     line2 = (
-        f"Eye W: {meas.eye_width_px:.1f} px  |  Iris R: {meas.iris_radius_px:.1f} px  |  "
-        f"Lateral sclera: {meas.lateral_sclera_px:.1f} px ({meas.lateral_sclera_ratio * 100:.1f}%)"
+        f"Eye W: {meas.eye_width_px:.1f} px  |  "
+        f"Lateral sclera: {meas.lateral_sclera_px:.1f} px{yaw_part}"
     )
     if label:
         line1 = f"{label}  |  {line1}"
 
+    line2_color = (70, 185, 255) if yaw_excluded else (180, 220, 255)
     cv2.putText(
         canvas, line1, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (240, 240, 240), 1, cv2.LINE_AA
     )
     cv2.putText(
-        canvas, line2, (10, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (180, 220, 255), 1, cv2.LINE_AA
+        canvas, line2, (10, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.44, line2_color, 1, cv2.LINE_AA
     )
     return canvas
