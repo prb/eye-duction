@@ -369,3 +369,30 @@ def test_sideways_mode_rejects_occluded_or_unrefined_eye(
         monkeypatch.setattr(det_mod, "_refine_iris_oblique", lambda *_a, **_kw: None)
         with pytest.raises(DetectionError, match="oblique iris"):
             detector.detect_rgb(rgb, mode="sideways")
+
+
+def test_refine_pupil_handles_catchlight_clipped_pupil_and_rejects_lid_streak() -> None:
+    """Catchlight-flattened pupils near mp_iris refine cleanly; horizontal lid streaks do not."""
+    import cv2
+
+    from eye_duction.detector import _refine_pupil
+
+    mp_lat = Point2D(20.0, 60.0)
+    mp_med = Point2D(140.0, 60.0)
+    mp_iris = Point2D(80.0, 60.0)
+    mp_w = 120.0
+
+    # Synthetic iris with a dark pupil clipped slightly horizontally (16x10 -> bw/bh = 1.6)
+    img_pupil = np.full((120, 160), 115, dtype=np.uint8)
+    cv2.ellipse(img_pupil, (80, 62), (8, 5), 0.0, 0.0, 360.0, (12,), -1)
+    res = _refine_pupil(img_pupil, mp_lat, mp_med, mp_iris, mp_w)
+    assert res is not None
+    pup_c, pup_r = res
+    assert abs(pup_c.x - 80.0) <= 2.5
+    assert abs(pup_c.y - 62.0) <= 2.5
+    assert 4.0 <= pup_r <= 10.0
+
+    # Synthetic eye with only a flat upper-eyelid shadow streak away from iris center -> rejected
+    img_streak = np.full((120, 160), 115, dtype=np.uint8)
+    cv2.rectangle(img_streak, (35, 36), (110, 41), (12,), -1)
+    assert _refine_pupil(img_streak, mp_lat, mp_med, mp_iris, mp_w) is None
