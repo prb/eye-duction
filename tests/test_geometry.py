@@ -8,7 +8,13 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from eye_duction.geometry import Calibration, EyeGeometry, Point2D, compute_duction_measurement
+from eye_duction.geometry import (
+    Calibration,
+    EyeGeometry,
+    Point2D,
+    compute_duction_measurement,
+    extract_head_pose_euler,
+)
 
 _FINITE_COORD = st.floats(min_value=-1e4, max_value=1e4, allow_nan=False, allow_infinity=False)
 _EYE_WIDTH = st.floats(min_value=20.0, max_value=2000.0, allow_nan=False, allow_infinity=False)
@@ -272,3 +278,66 @@ def test_calibration_anchor_properties(
     assert math.isclose(m_buried.score_raw, 0.0, abs_tol=1e-9)
     assert math.isclose(m_straight.score, 4.0, abs_tol=1e-9)
     assert math.isclose(m_straight.score_raw, 4.0, abs_tol=1e-9)
+
+
+@given(
+    yaw_deg=st.floats(min_value=-80.0, max_value=80.0, allow_nan=False, allow_infinity=False),
+    pitch_deg=st.floats(min_value=-80.0, max_value=80.0, allow_nan=False, allow_infinity=False),
+    roll_deg=st.floats(min_value=-175.0, max_value=175.0, allow_nan=False, allow_infinity=False),
+    scale=st.floats(min_value=0.1, max_value=10.0, allow_nan=False, allow_infinity=False),
+)
+def test_extract_head_pose_euler_roundtrip(
+    yaw_deg: float,
+    pitch_deg: float,
+    roll_deg: float,
+    scale: float,
+) -> None:
+    """ZYX Euler decomposition recovers (yaw, pitch, roll) accurately even with uniform scaling."""
+    cx, sx = math.cos(math.radians(pitch_deg)), math.sin(math.radians(pitch_deg))
+    cy, sy = math.cos(math.radians(yaw_deg)), math.sin(math.radians(yaw_deg))
+    cz, sz = math.cos(math.radians(roll_deg)), math.sin(math.radians(roll_deg))
+
+    # R = R_z(roll) @ R_y(yaw) @ R_x(pitch), scaled by `scale` and embedded in a 4x4 affine matrix
+    mat = [
+        [
+            scale * (cz * cy),
+            scale * (cz * sy * sx - sz * cx),
+            scale * (cz * sy * cx + sz * sx),
+            12.0,
+        ],
+        [
+            scale * (sz * cy),
+            scale * (sz * sy * sx + cz * cx),
+            scale * (sz * sy * cx - cz * sx),
+            -5.0,
+        ],
+        [scale * (-sy), scale * (cy * sx), scale * (cy * cx), 40.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+    pose = extract_head_pose_euler(mat)
+    assert math.isclose(pose.yaw_deg, yaw_deg, abs_tol=1e-6)
+    assert math.isclose(pose.pitch_deg, pitch_deg, abs_tol=1e-6)
+    assert math.isclose(pose.roll_deg, roll_deg, abs_tol=1e-6)
+
+
+def test_extract_head_pose_identity_and_validation() -> None:
+    """Identity matrix gives zero angles; malformed or degenerate matrices raise ValueError."""
+    eye4 = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+    pose = extract_head_pose_euler(eye4)
+    assert pose.yaw_deg == 0.0
+    assert pose.pitch_deg == 0.0
+    assert pose.roll_deg == 0.0
+
+    with pytest.raises(ValueError, match="3x3"):
+        extract_head_pose_euler([[1.0, 0.0], [0.0, 1.0]])
+
+    with pytest.raises(ValueError, match="degenerate"):
+        extract_head_pose_euler([[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+
+    with pytest.raises(ValueError, match="non-finite"):
+        extract_head_pose_euler([[float("nan"), 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])

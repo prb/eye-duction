@@ -23,8 +23,10 @@ from eye_duction.geometry import (
     Calibration,
     DuctionMeasurement,
     EyeGeometry,
+    HeadPose,
     Point2D,
     compute_duction_measurement,
+    extract_head_pose_euler,
 )
 
 register_heif_opener()
@@ -58,6 +60,7 @@ class EyeDetectionResult:
     lateral_canthus_refined: bool
     medial_canthus_refined: bool
     full_face: bool
+    head_pose: HeadPose | None
     lateral_sclera_area_ratio: float
     roi_bounds: tuple[int, int, int, int]  # (x0, y0, x1, y1) in original image coords
     fissure_mask_roi: NDArray[np.uint8] | None
@@ -399,6 +402,7 @@ class RightEyeDetector:
             num_faces=1,
             min_face_detection_confidence=0.1,
             min_face_presence_confidence=0.1,
+            output_facial_transformation_matrixes=True,
         )
         self._landmarker = mp.tasks.vision.FaceLandmarker.create_from_options(options)
 
@@ -414,7 +418,7 @@ class RightEyeDetector:
 
     def _detect_coarse_landmarks(
         self, rgb: NDArray[np.uint8]
-    ) -> tuple[Point2D, Point2D, Point2D, float, bool]:
+    ) -> tuple[Point2D, Point2D, Point2D, float, bool, HeadPose | None]:
         """Run MediaPipe FaceLandmarker with padding fallback for tightly cropped selfies."""
         h, w = rgb.shape[:2]
         attempts: tuple[tuple[int, int, int, int], ...] = (
@@ -464,7 +468,16 @@ class RightEyeDetector:
                 )
                 for idx in _MP_RIGHT_IRIS_RING
             ]
-            return lat, med, iris_c, float(np.mean(radii)), full_face
+
+            head_pose: HeadPose | None = None
+            if result.facial_transformation_matrixes:
+                mat = np.asarray(result.facial_transformation_matrixes[0], dtype=np.float64)
+                try:
+                    head_pose = extract_head_pose_euler(mat.tolist())
+                except ValueError:
+                    head_pose = None
+
+            return lat, med, iris_c, float(np.mean(radii)), full_face, head_pose
 
         raise DetectionError("No face landmarks detected in image")
 
@@ -476,7 +489,9 @@ class RightEyeDetector:
     ) -> EyeDetectionResult:
         """Analyze an RGB image array and return refined eye geometry and duction score."""
         h, w = rgb.shape[:2]
-        mp_lat, mp_med, mp_iris, mp_iris_r, full_face = self._detect_coarse_landmarks(rgb)
+        mp_lat, mp_med, mp_iris, mp_iris_r, full_face, head_pose = self._detect_coarse_landmarks(
+            rgb
+        )
         mp_eye_width = math.hypot(mp_med.x - mp_lat.x, mp_med.y - mp_lat.y)
         if mp_eye_width < 15.0:
             raise DetectionError(f"Detected eye width too small ({mp_eye_width:.1f} px)")
@@ -552,6 +567,7 @@ class RightEyeDetector:
             lateral_canthus_refined=lat_refined,
             medial_canthus_refined=med_refined,
             full_face=full_face,
+            head_pose=head_pose,
             lateral_sclera_area_ratio=lateral_sclera_area_ratio,
             roi_bounds=(x0, y0, x1, y1),
             fissure_mask_roi=fissure_mask,
@@ -614,6 +630,7 @@ def render_debug_overlay(
     result: EyeDetectionResult,
     *,
     calibration: Calibration | None = None,
+    max_yaw_deg: float | None = None,
     label: str = "",
 ) -> NDArray[np.uint8]:
     """Render a zoomed verification image (BGR) with axial 0-4 ruler ticks and pupil projection."""
@@ -704,7 +721,8 @@ def render_debug_overlay(
     cv2.circle(crop_bgr, _pt(lat), 6, (255, 80, 0), -1, cv2.LINE_AA)
     cv2.circle(crop_bgr, _pt(med), 6, (255, 0, 255), -1, cv2.LINE_AA)
 
-    banner_h = 68
+    has_pose = result.head_pose is not None
+    banner_h = 92 if has_pose else 68
     canvas: NDArray[np.uint8] = np.zeros(
         (crop_bgr.shape[0] + banner_h, crop_bgr.shape[1], 3), dtype=np.uint8
     )
@@ -728,4 +746,16 @@ def render_debug_overlay(
     cv2.putText(
         canvas, line2, (10, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (180, 220, 255), 1, cv2.LINE_AA
     )
+    if result.head_pose is not None:
+        pose = result.head_pose
+        yaw_excluded = max_yaw_deg is not None and abs(pose.yaw_deg) > max_yaw_deg
+        flag = f" [EXCLUDED >{max_yaw_deg:.1f}]" if yaw_excluded and max_yaw_deg is not None else ""
+        line3 = (
+            f"Yaw: {pose.yaw_deg:+.1f} deg  |  Pitch: {pose.pitch_deg:+.1f} deg  |  "
+            f"Roll: {pose.roll_deg:+.1f} deg{flag}"
+        )
+        line3_color = (70, 185, 255) if yaw_excluded else (180, 220, 255)
+        cv2.putText(
+            canvas, line3, (10, 76), cv2.FONT_HERSHEY_SIMPLEX, 0.44, line3_color, 1, cv2.LINE_AA
+        )
     return canvas
