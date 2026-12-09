@@ -38,8 +38,11 @@ from eye_duction.plotting import (
 )
 from eye_duction.trend import (
     ConfidenceBand,
+    DailyAggregate,
+    DailyStat,
     LinearTrend,
     ZeroCrossingForecast,
+    aggregate_by_day,
     fit_linear_trend,
     student_t_critical,
 )
@@ -52,6 +55,8 @@ __all__ = [
     "Calibration",
     "CaptureTimestamp",
     "ConfidenceBand",
+    "DailyAggregate",
+    "DailyStat",
     "DetectionError",
     "DuctionMeasurement",
     "EquatorRaySpan",
@@ -65,6 +70,7 @@ __all__ = [
     "SidewaysDetectionDetails",
     "SidewaysMeasurement",
     "ZeroCrossingForecast",
+    "aggregate_by_day",
     "calibrate_from_references",
     "compute_duction_measurement",
     "compute_sideways_measurement",
