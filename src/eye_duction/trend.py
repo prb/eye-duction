@@ -3,14 +3,31 @@
 from __future__ import annotations
 
 import math
+import statistics
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
+from typing import Literal
+
+DailyStat = Literal["mean", "median"]
 
 _SECONDS_PER_DAY = 86_400.0
 _MAX_FORECAST_DAYS = (
     36_500.0  # ~100 years; prevents datetime.timedelta overflow on near-flat slopes
 )
+
+
+@dataclass(frozen=True)
+class DailyAggregate:
+    """Summary of all valid measurements taken on a single local calendar day."""
+
+    day: date
+    timestamp: datetime
+    count: int
+    value: float
+    min_value: float
+    max_value: float
+    std_dev: float | None  # sample SD when count >= 2, else None
 
 
 @dataclass(frozen=True)
@@ -368,3 +385,64 @@ def fit_linear_trend(
         residual_std=residual_std,
         degrees_of_freedom=df,
     )
+
+
+def aggregate_by_day(
+    timestamps: Sequence[datetime],
+    scores: Sequence[float],
+    *,
+    stat: DailyStat = "mean",
+) -> list[DailyAggregate]:
+    """Group `(timestamps, scores)` by local calendar date (`ts.date()`), sorted chronologically.
+
+    Avoids pseudoreplication and unequal day weighting when multiple shots are taken in one
+    sitting. Single-shot days preserve their exact timestamp and score; multi-shot days use
+    their mean epoch timestamp (preserving the day's timezone offset) and the requested
+    summary statistic (`mean` or `median`), along with min/max and sample SD.
+    """
+    if len(timestamps) != len(scores):
+        raise ValueError("timestamps and scores must have equal length")
+    if stat not in ("mean", "median"):
+        raise ValueError(f"stat must be 'mean' or 'median', got {stat!r}")
+    if not timestamps:
+        return []
+
+    grouped: dict[date, list[tuple[datetime, float]]] = {}
+    for ts, sc in zip(timestamps, scores, strict=True):
+        val = float(sc)
+        if not math.isfinite(val):
+            raise ValueError("scores must be finite")
+        grouped.setdefault(ts.date(), []).append((ts, val))
+
+    aggregates: list[DailyAggregate] = []
+    for day in sorted(grouped):
+        day_pairs = sorted(grouped[day], key=lambda p: p[0].timestamp())
+        vals = [v for _, v in day_pairs]
+        count = len(vals)
+        if count == 1:
+            rep_ts = day_pairs[0][0]
+            center = vals[0]
+            std_dev: float | None = None
+        else:
+            mean_epoch = sum(t.timestamp() for t, _ in day_pairs) / count
+            tz = day_pairs[0][0].tzinfo
+            rep_ts = (
+                datetime.fromtimestamp(mean_epoch, tz=tz)
+                if tz is not None
+                else datetime.fromtimestamp(mean_epoch)
+            )
+            center = statistics.mean(vals) if stat == "mean" else statistics.median(vals)
+            std_dev = statistics.stdev(vals)
+
+        aggregates.append(
+            DailyAggregate(
+                day=day,
+                timestamp=rep_ts,
+                count=count,
+                value=float(center),
+                min_value=min(vals),
+                max_value=max(vals),
+                std_dev=std_dev,
+            )
+        )
+    return aggregates

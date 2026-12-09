@@ -96,15 +96,22 @@ def plot_timeline(
     confidence: float = 0.95,
     precomputed_trend: LinearTrend | None = None,
     title: str = "Right Eye Duction Score Time Series",
+    raw_points: Sequence[tuple[datetime, float]] | None = None,
+    spread_bars: Sequence[tuple[float, float]] | None = None,
+    point_label: str = "Measurements",
 ) -> LinearTrend | None:
     """Render the time-series plot with linear trend line and hurricane uncertainty cone.
 
     The x-axis uses true elapsed calendar days tightly cropped to the observed data plus
     `forecast_days` to the right. The projected 0.0 crossing date and confidence interval
     (however far out) are shown as a subtitle label rather than stretching the plot.
+    When daily aggregation is active, `raw_points` draws individual photos as translucent
+    dots and `spread_bars` draws per-day `(min, max)` whiskers around the daily markers.
     """
     if len(timestamps) != len(scores):
         raise ValueError("timestamps and scores must have equal length")
+    if spread_bars is not None and len(spread_bars) != len(timestamps):
+        raise ValueError("spread_bars must have the same length as timestamps")
     if forecast_days < 0.0:
         raise ValueError("forecast_days must be non-negative")
     if not timestamps:
@@ -116,9 +123,14 @@ def plot_timeline(
     import matplotlib.pyplot as plt
     from matplotlib.ticker import FuncFormatter, MaxNLocator
 
-    pairs = sorted(zip(timestamps, scores, strict=True), key=lambda p: p[0].timestamp())
-    ordered_ts = [p[0] for p in pairs]
-    ordered_scores = [float(p[1]) for p in pairs]
+    indices = sorted(range(len(timestamps)), key=lambda i: timestamps[i].timestamp())
+    ordered_ts = [timestamps[i] for i in indices]
+    ordered_scores = [float(scores[i]) for i in indices]
+    ordered_spreads = (
+        [(float(spread_bars[i][0]), float(spread_bars[i][1])) for i in indices]
+        if spread_bars is not None
+        else None
+    )
 
     plot_origin = ordered_ts[0]
     origin_sec = plot_origin.timestamp()
@@ -233,6 +245,49 @@ def plot_timeline(
                 zorder=1,
             )
 
+    # Optional individual shots (translucent) and per-day min-max whiskers
+    min_raw_day = 0.0
+    max_raw_day = max_obs_day
+    if raw_points:
+        raw_days = [(t.timestamp() - origin_sec) / _SECONDS_PER_DAY for t, _ in raw_points]
+        raw_ys = [float(s) for _, s in raw_points]
+        min_raw_day = min(0.0, min(raw_days))
+        max_raw_day = max(max_obs_day, max(raw_days))
+        ax.scatter(
+            raw_days,
+            raw_ys,
+            color="#42a5f5",
+            alpha=0.45,
+            edgecolors="none",
+            s=26,
+            label="Individual shots",
+            zorder=4,
+        )
+
+    if ordered_spreads is not None:
+        bar_xs: list[float] = []
+        bar_ys: list[float] = []
+        err_lo: list[float] = []
+        err_hi: list[float] = []
+        for x_d, y_c, (lo_v, hi_v) in zip(obs_days, ordered_scores, ordered_spreads, strict=True):
+            if hi_v - lo_v > 1e-9:
+                bar_xs.append(x_d)
+                bar_ys.append(y_c)
+                err_lo.append(max(0.0, y_c - lo_v))
+                err_hi.append(max(0.0, hi_v - y_c))
+        if bar_xs:
+            ax.errorbar(
+                bar_xs,
+                bar_ys,
+                yerr=[err_lo, err_hi],
+                fmt="none",
+                ecolor="#0d47a1",
+                elinewidth=1.4,
+                capsize=3.5,
+                alpha=0.65,
+                zorder=5,
+            )
+
     # Observed data points (with light connecting line)
     if len(obs_days) > 1:
         ax.plot(
@@ -250,19 +305,20 @@ def plot_timeline(
         edgecolors="white",
         linewidths=0.8,
         s=46,
-        label="Measurements",
+        label=point_label,
         zorder=6,
     )
 
     # Tightly cropped x-axis around observed span + short forecast window
     if max_obs_day <= 1e-6:
-        ax.set_xlim(-1.0, max(1.0, forecast_days))
+        ax.set_xlim(min(-1.0, min_raw_day - 0.35), max(1.0, forecast_days, max_raw_day + 0.35))
     else:
         left_pad = max(0.35, max_obs_day * 0.05)
-        right_end = max_obs_day + (
-            forecast_days if trend is not None else max(0.35, max_obs_day * 0.05)
+        right_end = max(
+            max_raw_day + 0.25,
+            max_obs_day + (forecast_days if trend is not None else max(0.35, max_obs_day * 0.05)),
         )
-        ax.set_xlim(-left_pad, right_end)
+        ax.set_xlim(min(0.0, min_raw_day) - left_pad, right_end)
 
     ax.set_ylim(-0.2, 4.2)
     ax.set_yticks([0, 1, 2, 3, 4])

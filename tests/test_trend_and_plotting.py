@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import statistics
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -10,9 +11,14 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from eye_duction.cli import build_parser
+from eye_duction.cli import (
+    TimeSeriesRecord,
+    _compute_records_trend,
+    build_parser,
+    write_timeline_plot,
+)
 from eye_duction.plotting import format_trend_summary, plot_timeline
-from eye_duction.trend import fit_linear_trend, student_t_critical
+from eye_duction.trend import DailyStat, aggregate_by_day, fit_linear_trend, student_t_critical
 
 _BASE_DT = datetime(2026, 12, 1, 7, 0, 0, tzinfo=UTC)
 
@@ -282,3 +288,123 @@ def test_cli_rejects_invalid_trend_and_forecast_args(bad_args: list[str]) -> Non
     with pytest.raises(SystemExit) as exc_info:
         parser.parse_args(bad_args)
     assert exc_info.value.code == 2
+
+
+@given(
+    entries=st.lists(
+        st.tuples(
+            st.integers(min_value=0, max_value=6),  # day offset
+            st.integers(min_value=0, max_value=1439),  # minute of day
+            st.floats(min_value=0.0, max_value=4.0, allow_nan=False, allow_infinity=False),
+        ),
+        min_size=1,
+        max_size=25,
+    ),
+    stat=st.sampled_from(["mean", "median"]),
+)
+def test_aggregate_by_day_properties(
+    entries: list[tuple[int, int, float]],
+    stat: DailyStat,
+) -> None:
+    """Daily aggregation groups by local calendar date, is permutation-invariant, and exact."""
+    timestamps = [
+        _BASE_DT.replace(hour=0, minute=0) + timedelta(days=d, minutes=m) for d, m, _ in entries
+    ]
+    scores = [sc for _, _, sc in entries]
+
+    aggs = aggregate_by_day(timestamps, scores, stat=stat)
+    aggs_rev = aggregate_by_day(list(reversed(timestamps)), list(reversed(scores)), stat=stat)
+
+    assert len(aggs) == len(aggs_rev)
+    assert sum(a.count for a in aggs) == len(entries)
+    assert [a.day for a in aggs] == sorted({t.date() for t in timestamps})
+
+    for a, b in zip(aggs, aggs_rev, strict=True):
+        assert a.day == b.day
+        assert a.count == b.count
+        assert math.isclose(a.value, b.value, rel_tol=1e-9, abs_tol=1e-12)
+        assert a.min_value <= a.value <= a.max_value
+        day_vals = [sc for ts, sc in zip(timestamps, scores, strict=True) if ts.date() == a.day]
+        expected_val = statistics.mean(day_vals) if stat == "mean" else statistics.median(day_vals)
+        assert math.isclose(a.value, expected_val, rel_tol=1e-9, abs_tol=1e-12)
+        if a.count == 1:
+            assert a.std_dev is None
+            matching_ts = next(ts for ts in timestamps if ts.date() == a.day)
+            assert a.timestamp == matching_ts
+        else:
+            assert a.std_dev is not None
+            assert a.std_dev >= 0.0
+
+
+def test_daily_aggregation_avoids_pseudoreplication_and_plots_whiskers(tmp_path: Path) -> None:
+    """Multi-shot days collapse to 1 trend point per day and render raw dots + spread whiskers."""
+
+    def _rec(dt: datetime, score: float, idx: int) -> TimeSeriesRecord:
+        return TimeSeriesRecord(
+            timestamp=dt,
+            timestamp_source="filename",
+            filename=f"shot_{idx}.jpg",
+            status="ok",
+            error="",
+            score=score,
+            score_raw=score,
+            pupil_rel_pos=None,
+            conjunctiva_score=score,
+            lateral_sclera_px=5.0,
+            lateral_sclera_ratio=0.1,
+            lateral_sclera_area_ratio=None,
+            eye_width_px=120.0,
+            iris_radius_px=28.0,
+            head_yaw_deg=35.0,
+            head_pitch_deg=0.0,
+            head_roll_deg=0.0,
+            full_face=False,
+            pupil_refined=True,
+            iris_refined=True,
+            lateral_canthus_refined=False,
+            medial_canthus_refined=False,
+            mode="sideways",
+            conjunctiva_gap_mm=1.0,
+        )
+
+    # 2 distinct days, 4 total shots: raw OLS would have n=4 (df=2), daily OLS must have n=2 (df=0)
+    two_day_recs = [
+        _rec(_BASE_DT, 1.0, 1),
+        _rec(_BASE_DT + timedelta(days=1, hours=1), 1.2, 2),
+        _rec(_BASE_DT + timedelta(days=1, hours=2), 1.3, 3),
+        _rec(_BASE_DT + timedelta(days=1, hours=3), 1.4, 4),
+    ]
+    trend_daily, aggs = _compute_records_trend(two_day_recs, daily=True, daily_stat="mean")
+    trend_raw, _ = _compute_records_trend(two_day_recs, daily=False)
+    assert len(aggs) == 2
+    assert trend_daily is not None and trend_daily.n == 2 and not trend_daily.has_uncertainty
+    assert trend_raw is not None and trend_raw.n == 4 and trend_raw.has_uncertainty
+
+    # 3 distinct days with multi-shot spread -> renders plot cleanly with whiskers & raw dots
+    three_day_recs = [
+        *two_day_recs,
+        _rec(_BASE_DT + timedelta(days=3, hours=1), 0.7, 5),
+        _rec(_BASE_DT + timedelta(days=3, hours=2), 0.9, 6),
+    ]
+    trend_3d, aggs_3d = _compute_records_trend(three_day_recs, daily=True, daily_stat="median")
+    assert len(aggs_3d) == 3
+    assert trend_3d is not None and trend_3d.n == 3 and trend_3d.has_uncertainty
+    out_plot = tmp_path / "daily_timeline.png"
+    assert write_timeline_plot(
+        three_day_recs,
+        out_plot,
+        mode="sideways",
+        daily=True,
+        daily_stat="median",
+        precomputed_trend=trend_3d,
+    )
+    assert out_plot.is_file() and out_plot.stat().st_size > 5000
+
+
+def test_aggregate_by_day_validation() -> None:
+    """aggregate_by_day rejects mismatched lengths and non-finite scores."""
+    assert aggregate_by_day([], []) == []
+    with pytest.raises(ValueError, match="equal length"):
+        aggregate_by_day([_BASE_DT], [1.0, 2.0])
+    with pytest.raises(ValueError, match="finite"):
+        aggregate_by_day([_BASE_DT], [float("nan")])

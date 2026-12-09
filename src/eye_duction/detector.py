@@ -207,9 +207,17 @@ def _refine_pupil(
             r_est = math.sqrt(area / math.pi)
             if r_est < mp_eye_width * 0.03 or r_est > mp_eye_width * 0.14:
                 continue
+            cx_c = float(centroids[lbl, 0])
+            cy_c = float(centroids[lbl, 1])
+            dist = math.hypot((px0 + cx_c) - mp_iris_roi.x, (py0 + cy_c) - mp_iris_roi.y)
+            near_iris = dist <= mp_eye_width * 0.15
+
             # Reject flat horizontal lid-shadow streaks; allow vertically elongated ellipses
-            # caused by horizontal foreshortening at extreme lateral gaze.
-            if bw > bh * 1.45:
+            # caused by horizontal foreshortening at extreme lateral gaze. Near the MediaPipe
+            # iris center, allow slightly wider/notched blobs when a horizontal screen
+            # catchlight clips the upper portion of a constricted pupil.
+            max_w_over_h = 1.85 if near_iris else 1.45
+            if bw > bh * max_w_over_h:
                 continue
             aspect = min(bw, bh) / max(bw, bh)
             if aspect < 0.40:
@@ -225,7 +233,8 @@ def _refine_pupil(
             if perim <= 0.0:
                 continue
             circularity = (4.0 * math.pi * area) / (perim * perim)
-            if circularity < 0.45:
+            min_circ = 0.30 if near_iris else 0.45
+            if circularity < min_circ:
                 continue
 
             ring_k = max(9, round(r_est * 1.8) | 1)
@@ -238,12 +247,10 @@ def _refine_pupil(
             mean_in = float(patch[labels == lbl].mean())
             mean_out = float(patch[ring].mean())
             contrast = mean_out - mean_in
-            if contrast < 12.0:
+            min_contrast = 18.0 if (near_iris and (bw > bh * 1.45 or circularity < 0.45)) else 12.0
+            if contrast < min_contrast:
                 continue
 
-            cx_c = float(centroids[lbl, 0])
-            cy_c = float(centroids[lbl, 1])
-            dist = math.hypot((px0 + cx_c) - mp_iris_roi.x, (py0 + cy_c) - mp_iris_roi.y)
             score = (
                 circularity * contrast * (255.0 - mean_in) / (1.0 + dist / (mp_eye_width * 0.45))
             )
