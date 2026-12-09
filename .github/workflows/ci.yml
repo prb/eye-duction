@@ -66,8 +66,23 @@ jobs:
           enable-cache: true
           python-version: ${{ matrix.python-version }}
 
+      - name: Install MediaPipe system libraries
+        # libmediapipe.so links against EGL/GLES, which the Ubuntu runner image lacks.
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends libegl1 libgles2 libgl1
+
       - name: Install dependencies (locked)
         run: uv sync --locked --extra dev
+
+      - name: Check MediaPipe native dependencies
+        run: |
+          lib="$(find .venv -path '*mediapipe/tasks/c/libmediapipe.so' -print -quit)"
+          test -n "$lib" || { echo "::error::libmediapipe.so not found in .venv"; exit 1; }
+          if ldd "$lib" | grep 'not found'; then
+            echo "::error::libmediapipe.so has unresolved shared-library dependencies"
+            exit 1
+          fi
 
       - name: Restore face landmarker model
         id: model-cache
