@@ -11,13 +11,15 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from eye_duction.cli import build_parser, main
+from eye_duction.cli import build_parser, main, process_directory
 from eye_duction.detector import (
+    DetectionError,
     RightEyeDetector,
     calibrate_from_references,
     load_image_rgb,
     render_debug_overlay,
 )
+from eye_duction.geometry import HeadPose, Point2D
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 SAMPLE_IMAGE = FIXTURES_DIR / "IMG_5100.png"
@@ -38,6 +40,7 @@ def test_detect_sample_and_reference_images() -> None:
         assert 0.05 <= cal.buried_pupil_ratio <= 0.20
 
         straight_r = detector.detect_file(STRAIGHT_REF, calibration=cal)
+        assert straight_r.measurement is not None
         assert straight_r.pupil_refined is True
         assert straight_r.iris_refined is True
         assert straight_r.full_face is True
@@ -46,6 +49,7 @@ def test_detect_sample_and_reference_images() -> None:
         assert 3.5 <= straight_r.measurement.score <= 4.0
 
         other_mirrored = detector.detect_file(OTHER_EYE_REF, mirrored=True, calibration=cal)
+        assert other_mirrored.measurement is not None
         assert other_mirrored.pupil_refined is True
         assert other_mirrored.iris_refined is True
         assert other_mirrored.head_pose is not None
@@ -53,6 +57,7 @@ def test_detect_sample_and_reference_images() -> None:
         assert other_mirrored.measurement.score == 0.0
 
         sample = detector.detect_file(SAMPLE_IMAGE, calibration=cal)
+        assert sample.measurement is not None
         assert sample.pupil_refined is True
         assert sample.iris_refined is True
         assert sample.lateral_canthus_refined is True
@@ -177,6 +182,7 @@ def test_degenerate_pose_matrix_keeps_valid_measurement(
 
     assert result.head_pose is None
     assert result.pupil_refined is True
+    assert result.measurement is not None
     assert result.measurement.eye_width_px > 50.0
 
 
@@ -207,6 +213,7 @@ def test_sideways_mode_fixtures_and_wb_invariance() -> None:
         assert 0.25 <= cal.straight_gap_over_2r <= 0.50
 
         straight_res = detector.detect_file(STRAIGHT_REF, calibration=cal, mode="sideways")
+        assert straight_res.measurement is None
         assert straight_res.sideways is not None
         assert straight_res.sideways.measurement.valid_rays >= 7
         assert 3.0 <= straight_res.sideways.measurement.est_mm <= 5.0
@@ -297,3 +304,68 @@ def test_cli_rejects_invalid_straight_gap_ratio(bad_ratio: str) -> None:
     with pytest.raises(SystemExit) as exc_info:
         parser.parse_args(["--mode", "sideways", "--straight-gap-ratio", bad_ratio])
     assert exc_info.value.code == 2
+
+
+def test_cli_rejects_max_yaw_with_sideways_mode(tmp_path: Path) -> None:
+    """Combining --mode sideways with --max-yaw is rejected in both CLI and process_directory."""
+    with pytest.raises(SystemExit) as exc_info:
+        main([str(tmp_path), "--mode", "sideways", "--max-yaw", "5"])
+    assert exc_info.value.code == 2
+
+    with pytest.raises(ValueError, match="axial mode"):
+        process_directory(tmp_path, mode="sideways", max_yaw_deg=5.0)
+
+
+def test_sideways_mode_rejects_occluded_or_unrefined_eye(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Missing/occluded eyes must raise DetectionError in sideways mode, never return 0.0."""
+    import eye_duction.detector as det_mod
+
+    rgb = load_image_rgb(STRAIGHT_REF)
+    with RightEyeDetector(allow_download=False) as detector:
+        real_coarse = detector._detect_coarse_landmarks
+
+        # 1. Eye width too small (e.g. occluded wrong-way eye at ~46 px)
+        monkeypatch.setattr(
+            detector,
+            "_detect_coarse_landmarks",
+            lambda _rgb: (
+                Point2D(100.0, 100.0),
+                Point2D(146.0, 100.0),
+                Point2D(123.0, 100.0),
+                10.0,
+                False,
+                HeadPose(yaw_deg=0.0, pitch_deg=0.0, roll_deg=0.0),
+            ),
+        )
+        with pytest.raises(DetectionError, match="eye width too small"):
+            detector.detect_rgb(rgb, mode="sideways")
+
+        # 2. Head turned strongly away from tested eye (negative yaw)
+        monkeypatch.setattr(
+            detector,
+            "_detect_coarse_landmarks",
+            lambda _rgb: (
+                Point2D(100.0, 100.0),
+                Point2D(220.0, 100.0),
+                Point2D(160.0, 100.0),
+                25.0,
+                False,
+                HeadPose(yaw_deg=-35.0, pitch_deg=0.0, roll_deg=0.0),
+            ),
+        )
+        with pytest.raises(DetectionError, match="turned away"):
+            detector.detect_rgb(rgb, mode="sideways")
+
+        # Restore real coarse landmarks, then simulate failed pupil & oblique iris fits
+        monkeypatch.setattr(detector, "_detect_coarse_landmarks", real_coarse)
+
+        monkeypatch.setattr(det_mod, "_refine_pupil", lambda *_a, **_kw: None)
+        with pytest.raises(DetectionError, match="refined pupil"):
+            detector.detect_rgb(rgb, mode="sideways")
+
+        monkeypatch.undo()
+        monkeypatch.setattr(det_mod, "_refine_iris_oblique", lambda *_a, **_kw: None)
+        with pytest.raises(DetectionError, match="oblique iris"):
+            detector.detect_rgb(rgb, mode="sideways")

@@ -52,6 +52,8 @@ MeasurementMode = Literal["axial", "sideways"]
 
 _SIDEWAYS_MIN_VALID_RAYS = 3
 _SIDEWAYS_MIN_RAY_SPAN_PX = 2.0
+_SIDEWAYS_MIN_EYE_WIDTH_PX = 80.0
+_SIDEWAYS_MIN_YAW_DEG = -15.0
 
 
 class DetectionError(RuntimeError):
@@ -80,10 +82,14 @@ class SidewaysDetectionDetails:
 
 @dataclass(frozen=True)
 class EyeDetectionResult:
-    """Full detection output including refined geometry, metrics, and diagnostic info."""
+    """Full detection output including refined geometry, metrics, and diagnostic info.
+
+    In ``axial`` mode, ``measurement`` is populated and ``sideways`` is ``None``.
+    In ``sideways`` mode, ``sideways`` is populated and ``measurement`` is ``None``.
+    """
 
     geometry: EyeGeometry
-    measurement: DuctionMeasurement
+    measurement: DuctionMeasurement | None
     pupil_refined: bool
     iris_refined: bool
     lateral_canthus_refined: bool
@@ -779,6 +785,17 @@ class RightEyeDetector:
         mp_eye_width = math.hypot(mp_med.x - mp_lat.x, mp_med.y - mp_lat.y)
         if mp_eye_width < 15.0:
             raise DetectionError(f"Detected eye width too small ({mp_eye_width:.1f} px)")
+        if mode == "sideways":
+            if mp_eye_width < _SIDEWAYS_MIN_EYE_WIDTH_PX:
+                raise DetectionError(
+                    f"Detected eye width too small for sideways mode ({mp_eye_width:.1f} px "
+                    f"< {_SIDEWAYS_MIN_EYE_WIDTH_PX:.0f} px)"
+                )
+            if head_pose is not None and head_pose.yaw_deg < _SIDEWAYS_MIN_YAW_DEG:
+                raise DetectionError(
+                    f"Head turned away from tested eye (yaw {head_pose.yaw_deg:+.1f} deg "
+                    f"< {_SIDEWAYS_MIN_YAW_DEG:.0f} deg)"
+                )
 
         cx = (mp_lat.x + mp_med.x) / 2.0
         cy = (mp_lat.y + mp_med.y) / 2.0
@@ -801,6 +818,8 @@ class RightEyeDetector:
             pupil_roi, pupil_r = pupil_res
             pupil_refined = True
         else:
+            if mode == "sideways":
+                raise DetectionError("Sideways mode requires a refined pupil detection")
             pupil_roi = mp_iris_roi
             pupil_r = mp_iris_r * 0.3
             pupil_refined = False
@@ -808,17 +827,18 @@ class RightEyeDetector:
         if mode == "sideways":
             iris_res = _refine_iris_oblique(red_clean, pupil_roi, pupil_r, mp_eye_width)
             if iris_res is None:
-                iris_res = _refine_iris(red_clean, pupil_roi, pupil_r, mp_eye_width)
-        else:
-            iris_res = _refine_iris(red_clean, pupil_roi, pupil_r, mp_eye_width)
-
-        if iris_res is not None:
+                raise DetectionError("Sideways mode could not fit oblique iris boundary")
             iris_roi, iris_r = iris_res
             iris_refined = True
         else:
-            iris_roi = pupil_roi
-            iris_r = mp_iris_r
-            iris_refined = False
+            iris_res = _refine_iris(red_clean, pupil_roi, pupil_r, mp_eye_width)
+            if iris_res is not None:
+                iris_roi, iris_r = iris_res
+                iris_refined = True
+            else:
+                iris_roi = pupil_roi
+                iris_r = mp_iris_r
+                iris_refined = False
 
         active_cal = calibration if calibration is not None else self.calibration
         sideways_details: SidewaysDetectionDetails | None = None
@@ -866,26 +886,11 @@ class RightEyeDetector:
             iris_radius=iris_r,
         )
 
-        if sideways_details is not None:
-            try:
-                measurement = compute_duction_measurement(geometry, calibration=active_cal)
-            except ValueError:
-                sw_m = sideways_details.measurement
-                measurement = DuctionMeasurement(
-                    eye_width_px=mp_eye_width,
-                    pupil_offset_px=0.0,
-                    pupil_rel_pos=0.0,
-                    iris_radius_px=iris_r,
-                    iris_width_ratio=(2.0 * iris_r) / mp_eye_width,
-                    lateral_sclera_px=sw_m.gap_px,
-                    lateral_sclera_ratio=sw_m.gap_px / mp_eye_width,
-                    score_raw=sw_m.score_raw,
-                    score=sw_m.score,
-                    conjunctiva_score_raw=sw_m.score_raw,
-                    conjunctiva_score=sw_m.score,
-                )
-        else:
-            measurement = compute_duction_measurement(geometry, calibration=active_cal)
+        measurement: DuctionMeasurement | None = (
+            None
+            if sideways_details is not None
+            else compute_duction_measurement(geometry, calibration=active_cal)
+        )
 
         return EyeDetectionResult(
             geometry=geometry,
@@ -939,14 +944,16 @@ def calibrate_from_references(
 
     if straight_path is not None:
         right_res = detector.detect_file(straight_path, mirrored=mirrored)
-        pupil_vals = [right_res.measurement.pupil_rel_pos]
-        sclera_vals = [right_res.measurement.lateral_sclera_ratio]
-        if right_res.full_face:
-            left_res = detector.detect_file(straight_path, mirrored=not mirrored)
-            pupil_vals.append(left_res.measurement.pupil_rel_pos)
-            sclera_vals.append(left_res.measurement.lateral_sclera_ratio)
-        straight_pupil = float(np.mean(pupil_vals))
-        straight_sclera = float(np.mean(sclera_vals))
+        if right_res.measurement is not None:
+            pupil_vals = [right_res.measurement.pupil_rel_pos]
+            sclera_vals = [right_res.measurement.lateral_sclera_ratio]
+            if right_res.full_face:
+                left_res = detector.detect_file(straight_path, mirrored=not mirrored)
+                if left_res.measurement is not None:
+                    pupil_vals.append(left_res.measurement.pupil_rel_pos)
+                    sclera_vals.append(left_res.measurement.lateral_sclera_ratio)
+            straight_pupil = float(np.mean(pupil_vals))
+            straight_sclera = float(np.mean(sclera_vals))
 
         if mode == "sideways":
             sw_right = detector.detect_file(straight_path, mirrored=mirrored, mode="sideways")
@@ -964,7 +971,8 @@ def calibrate_from_references(
 
     if other_eye_path is not None:
         other_res = detector.detect_file(other_eye_path, mirrored=not mirrored)
-        buried_pupil = other_res.measurement.pupil_rel_pos
+        if other_res.measurement is not None:
+            buried_pupil = other_res.measurement.pupil_rel_pos
 
     return Calibration(
         straight_ahead_ratio=straight_pupil,
@@ -1038,6 +1046,8 @@ def render_debug_overlay(
             f"Iris R: {sw_m.iris_radius_px:.1f} px  |  Rays: {sw_m.valid_rays}/{sw_m.total_rays}"
         )
     else:
+        if meas is None:
+            raise ValueError("EyeDetectionResult requires measurement when sideways is None")
         # Full L -> M axial line
         cv2.line(crop_bgr, _pt(lat), _pt(med), (210, 210, 210), 1, cv2.LINE_AA)
 

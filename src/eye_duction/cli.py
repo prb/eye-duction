@@ -171,6 +171,8 @@ def process_directory(
     """Process all supported images in input_dir sorted chronologically."""
     if max_yaw_deg is not None and (not math.isfinite(max_yaw_deg) or max_yaw_deg <= 0.0):
         raise ValueError("max_yaw_deg must be positive")
+    if mode == "sideways" and max_yaw_deg is not None:
+        raise ValueError("max_yaw_deg is only supported in axial mode")
     if straight_gap_over_2r is not None and (
         not math.isfinite(straight_gap_over_2r) or straight_gap_over_2r <= 0.0
     ):
@@ -220,6 +222,15 @@ def process_directory(
                 meas = result.measurement
                 pose = result.head_pose
                 sw_m = result.sideways.measurement if result.sideways is not None else None
+                geom = result.geometry
+                eye_width_px = (
+                    meas.eye_width_px
+                    if meas is not None
+                    else math.hypot(
+                        geom.medial_canthus.x - geom.lateral_canthus.x,
+                        geom.medial_canthus.y - geom.lateral_canthus.y,
+                    )
+                )
 
                 status = "ok"
                 err_msg = ""
@@ -247,24 +258,40 @@ def process_directory(
                         filename=path.name,
                         status=status,
                         error=err_msg,
-                        score=sw_m.score if sw_m is not None else meas.score,
-                        score_raw=sw_m.score_raw if sw_m is not None else meas.score_raw,
-                        pupil_rel_pos=None if sw_m is not None else meas.pupil_rel_pos,
+                        score=(
+                            sw_m.score
+                            if sw_m is not None
+                            else (meas.score if meas is not None else None)
+                        ),
+                        score_raw=(
+                            sw_m.score_raw
+                            if sw_m is not None
+                            else (meas.score_raw if meas is not None else None)
+                        ),
+                        pupil_rel_pos=meas.pupil_rel_pos if meas is not None else None,
                         conjunctiva_score=(
-                            sw_m.score if sw_m is not None else meas.conjunctiva_score
+                            sw_m.score
+                            if sw_m is not None
+                            else (meas.conjunctiva_score if meas is not None else None)
                         ),
                         lateral_sclera_px=(
-                            sw_m.gap_px if sw_m is not None else meas.lateral_sclera_px
+                            sw_m.gap_px
+                            if sw_m is not None
+                            else (meas.lateral_sclera_px if meas is not None else None)
                         ),
                         lateral_sclera_ratio=(
-                            sw_m.gap_over_2r if sw_m is not None else meas.lateral_sclera_ratio
+                            sw_m.gap_over_2r
+                            if sw_m is not None
+                            else (meas.lateral_sclera_ratio if meas is not None else None)
                         ),
                         lateral_sclera_area_ratio=(
                             None if sw_m is not None else result.lateral_sclera_area_ratio
                         ),
-                        eye_width_px=meas.eye_width_px,
+                        eye_width_px=eye_width_px,
                         iris_radius_px=(
-                            sw_m.iris_radius_px if sw_m is not None else meas.iris_radius_px
+                            sw_m.iris_radius_px
+                            if sw_m is not None
+                            else (meas.iris_radius_px if meas is not None else geom.iris_radius)
                         ),
                         head_yaw_deg=pose.yaw_deg if pose is not None else None,
                         head_pitch_deg=pose.pitch_deg if pose is not None else None,
@@ -371,18 +398,24 @@ def write_timeline_plot(
     records: Sequence[TimeSeriesRecord],
     plot_path: Path,
     *,
+    mode: MeasurementMode = "axial",
     include_trend: bool = True,
     forecast_days: float = DEFAULT_FORECAST_DAYS,
     trend_window_days: float | None = None,
     precomputed_trend: LinearTrend | None = None,
 ) -> bool:
-    """Plot the pupil-axial duction score time series with optional trend & hurricane cone."""
+    """Plot the duction score time series with optional trend & hurricane cone."""
     valid = [r for r in records if r.status == "ok" and r.score is not None]
     if not valid:
         return False
 
     times = [r.timestamp for r in valid]
     scores = [r.score for r in valid if r.score is not None]
+    title = (
+        "Right Eye Lateral Conjunctiva Duction Time Series"
+        if mode == "sideways"
+        else "Right Eye Pupil Axial Position Time Series"
+    )
     plot_timeline(
         times,
         scores,
@@ -391,6 +424,7 @@ def write_timeline_plot(
         forecast_days=forecast_days,
         trend_window_days=trend_window_days,
         precomputed_trend=precomputed_trend,
+        title=title,
     )
     return True
 
@@ -552,9 +586,9 @@ def build_parser() -> argparse.ArgumentParser:
         type=_positive_float,
         default=None,
         help=(
-            "Optional max allowed absolute head yaw in degrees; photos exceeding this are "
-            "marked excluded_yaw in CSV and omitted from the trend and timeline chart "
-            "(photos whose head pose cannot be estimated are kept as ok)"
+            "Optional max allowed absolute head yaw in degrees (axial mode only); photos "
+            "exceeding this are marked excluded_yaw in CSV and omitted from the trend and "
+            "timeline chart (photos whose head pose cannot be estimated are kept as ok)"
         ),
     )
     parser.add_argument(
@@ -604,8 +638,9 @@ def build_parser() -> argparse.ArgumentParser:
         type=_positive_float,
         default=None,
         help=(
-            "Fallback straight-ahead lateral conjunctiva gap/(2r) ratio in sideways mode when "
-            f"uncalibrated (default: {DEFAULT_STRAIGHT_GAP_OVER_2R})"
+            "Fallback straight-ahead lateral conjunctiva gap/(2r) ratio in sideways mode, "
+            f"used only when no straight reference is available "
+            f"(default: {DEFAULT_STRAIGHT_GAP_OVER_2R})"
         ),
     )
     parser.add_argument(
@@ -635,6 +670,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         no_calibrate=args.no_calibrate,
     )
     mode: MeasurementMode = args.mode
+    if mode == "sideways" and args.max_yaw is not None:
+        parser.error(
+            "--max-yaw is only supported with --mode axial "
+            "(sideways mode uses intentional head turns)"
+        )
     try:
         records, calibration = process_directory(
             args.input_dir,
@@ -673,6 +713,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.plot is not None and write_timeline_plot(
         records,
         args.plot,
+        mode=mode,
         include_trend=not args.no_trend,
         forecast_days=args.forecast_days,
         trend_window_days=args.trend_window,
