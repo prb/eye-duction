@@ -11,13 +11,15 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from eye_duction.cli import build_parser, main
+from eye_duction.cli import build_parser, main, process_directory
 from eye_duction.detector import (
+    DetectionError,
     RightEyeDetector,
     calibrate_from_references,
     load_image_rgb,
     render_debug_overlay,
 )
+from eye_duction.geometry import HeadPose, Point2D
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 SAMPLE_IMAGE = FIXTURES_DIR / "IMG_5100.png"
@@ -38,6 +40,7 @@ def test_detect_sample_and_reference_images() -> None:
         assert 0.05 <= cal.buried_pupil_ratio <= 0.20
 
         straight_r = detector.detect_file(STRAIGHT_REF, calibration=cal)
+        assert straight_r.measurement is not None
         assert straight_r.pupil_refined is True
         assert straight_r.iris_refined is True
         assert straight_r.full_face is True
@@ -46,6 +49,7 @@ def test_detect_sample_and_reference_images() -> None:
         assert 3.5 <= straight_r.measurement.score <= 4.0
 
         other_mirrored = detector.detect_file(OTHER_EYE_REF, mirrored=True, calibration=cal)
+        assert other_mirrored.measurement is not None
         assert other_mirrored.pupil_refined is True
         assert other_mirrored.iris_refined is True
         assert other_mirrored.head_pose is not None
@@ -53,6 +57,7 @@ def test_detect_sample_and_reference_images() -> None:
         assert other_mirrored.measurement.score == 0.0
 
         sample = detector.detect_file(SAMPLE_IMAGE, calibration=cal)
+        assert sample.measurement is not None
         assert sample.pupil_refined is True
         assert sample.iris_refined is True
         assert sample.lateral_canthus_refined is True
@@ -177,6 +182,7 @@ def test_degenerate_pose_matrix_keeps_valid_measurement(
 
     assert result.head_pose is None
     assert result.pupil_refined is True
+    assert result.measurement is not None
     assert result.measurement.eye_width_px > 50.0
 
 
@@ -193,3 +199,173 @@ def test_overlay_adds_third_banner_line_when_head_pose_present() -> None:
     ov_without = render_debug_overlay(rgb, result_no_pose, max_yaw_deg=5.0)
     assert ov_with.shape[1] == ov_without.shape[1]
     assert ov_with.shape[0] - ov_without.shape[0] == 24
+
+
+def test_sideways_mode_fixtures_and_wb_invariance() -> None:
+    """Sideways mode separates straight, partial, and buried eyes cleanly across WB/exposure."""
+    with RightEyeDetector(allow_download=False) as detector:
+        cal = calibrate_from_references(
+            detector,
+            straight_path=STRAIGHT_REF,
+            mode="sideways",
+        )
+        assert cal.straight_gap_over_2r is not None
+        assert 0.25 <= cal.straight_gap_over_2r <= 0.50
+
+        straight_res = detector.detect_file(STRAIGHT_REF, calibration=cal, mode="sideways")
+        assert straight_res.measurement is None
+        assert straight_res.sideways is not None
+        assert straight_res.sideways.measurement.valid_rays >= 7
+        assert 3.0 <= straight_res.sideways.measurement.est_mm <= 5.0
+        assert 3.4 <= straight_res.sideways.measurement.score <= 4.0
+
+        other_res = detector.detect_file(
+            OTHER_EYE_REF, mirrored=True, calibration=cal, mode="sideways"
+        )
+        assert other_res.sideways is not None
+        assert other_res.sideways.measurement.gap_px == 0.0
+        assert other_res.sideways.measurement.est_mm == 0.0
+        assert other_res.sideways.measurement.score == 0.0
+
+        sample_res = detector.detect_file(SAMPLE_IMAGE, calibration=cal, mode="sideways")
+        assert sample_res.sideways is not None
+        assert sample_res.sideways.measurement.valid_rays >= 5
+        assert 0.2 <= sample_res.sideways.measurement.est_mm <= 1.5
+        assert 0.2 <= sample_res.sideways.measurement.score <= 1.6
+
+        # Exposure and RGB white-balance shifts should leave straight & buried estimates stable
+        base_straight = load_image_rgb(STRAIGHT_REF).astype(np.float32)
+        base_other = load_image_rgb(OTHER_EYE_REF, mirrored=True).astype(np.float32)
+        for gains in ((0.80, 0.80, 0.80), (1.12, 1.00, 0.88), (0.88, 1.00, 1.12)):
+            gain_arr = np.array(gains, dtype=np.float32)
+            pert_s = np.clip(base_straight * gain_arr, 0, 255).astype(np.uint8)
+            pert_o = np.clip(base_other * gain_arr, 0, 255).astype(np.uint8)
+
+            res_s = detector.detect_rgb(pert_s, calibration=cal, mode="sideways")
+            res_o = detector.detect_rgb(pert_o, calibration=cal, mode="sideways")
+            assert res_s.sideways is not None
+            assert res_o.sideways is not None
+            assert (
+                abs(res_s.sideways.measurement.est_mm - straight_res.sideways.measurement.est_mm)
+                <= 0.6
+            )
+            assert res_o.sideways.measurement.est_mm == 0.0
+
+
+def test_cli_sideways_mode_end_to_end(tmp_path: Path) -> None:
+    """CLI --mode sideways writes mode/conjunctiva_gap_mm to CSV, overlays, and timeline plot."""
+    input_dir = tmp_path / "images"
+    input_dir.mkdir()
+    shutil.copy2(STRAIGHT_REF, input_dir / STRAIGHT_REF.name)
+    shutil.copy2(SAMPLE_IMAGE, input_dir / SAMPLE_IMAGE.name)
+
+    out_csv = tmp_path / "measurements.csv"
+    overlay_dir = tmp_path / "overlays"
+    plot_path = tmp_path / "timeline.png"
+
+    exit_code = main(
+        [
+            str(input_dir),
+            "--mode",
+            "sideways",
+            "--reference-dir",
+            str(FIXTURES_DIR),
+            "--output",
+            str(out_csv),
+            "--overlay-dir",
+            str(overlay_dir),
+            "--plot",
+            str(plot_path),
+        ]
+    )
+    assert exit_code == 0
+    assert out_csv.is_file()
+    assert (overlay_dir / "STRAIGHT_overlay.png").is_file()
+    assert (overlay_dir / "IMG_5100_overlay.png").is_file()
+    assert plot_path.is_file()
+
+    with out_csv.open(encoding="utf-8") as f:
+        by_name = {r["filename"]: r for r in csv.DictReader(f)}
+
+    assert by_name["STRAIGHT.png"]["mode"] == "sideways"
+    assert by_name["STRAIGHT.png"]["status"] == "ok"
+    assert float(by_name["STRAIGHT.png"]["conjunctiva_gap_mm"]) >= 3.0
+    assert float(by_name["STRAIGHT.png"]["score"]) >= 3.4
+
+    assert by_name["IMG_5100.png"]["mode"] == "sideways"
+    assert by_name["IMG_5100.png"]["status"] == "ok"
+    assert 0.2 <= float(by_name["IMG_5100.png"]["conjunctiva_gap_mm"]) <= 1.5
+
+
+@pytest.mark.parametrize("bad_ratio", ["0", "-0.3", "nan", "inf"])
+def test_cli_rejects_invalid_straight_gap_ratio(bad_ratio: str) -> None:
+    """Invalid --straight-gap-ratio values fail fast in argparse with exit code 2."""
+    parser = build_parser()
+    with pytest.raises(SystemExit) as exc_info:
+        parser.parse_args(["--mode", "sideways", "--straight-gap-ratio", bad_ratio])
+    assert exc_info.value.code == 2
+
+
+def test_cli_rejects_max_yaw_with_sideways_mode(tmp_path: Path) -> None:
+    """Combining --mode sideways with --max-yaw is rejected in both CLI and process_directory."""
+    with pytest.raises(SystemExit) as exc_info:
+        main([str(tmp_path), "--mode", "sideways", "--max-yaw", "5"])
+    assert exc_info.value.code == 2
+
+    with pytest.raises(ValueError, match="axial mode"):
+        process_directory(tmp_path, mode="sideways", max_yaw_deg=5.0)
+
+
+def test_sideways_mode_rejects_occluded_or_unrefined_eye(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Missing/occluded eyes must raise DetectionError in sideways mode, never return 0.0."""
+    import eye_duction.detector as det_mod
+
+    rgb = load_image_rgb(STRAIGHT_REF)
+    with RightEyeDetector(allow_download=False) as detector:
+        real_coarse = detector._detect_coarse_landmarks
+
+        # 1. Eye width too small (e.g. occluded wrong-way eye at ~46 px)
+        monkeypatch.setattr(
+            detector,
+            "_detect_coarse_landmarks",
+            lambda _rgb: (
+                Point2D(100.0, 100.0),
+                Point2D(146.0, 100.0),
+                Point2D(123.0, 100.0),
+                10.0,
+                False,
+                HeadPose(yaw_deg=0.0, pitch_deg=0.0, roll_deg=0.0),
+            ),
+        )
+        with pytest.raises(DetectionError, match="eye width too small"):
+            detector.detect_rgb(rgb, mode="sideways")
+
+        # 2. Head turned strongly away from tested eye (negative yaw)
+        monkeypatch.setattr(
+            detector,
+            "_detect_coarse_landmarks",
+            lambda _rgb: (
+                Point2D(100.0, 100.0),
+                Point2D(220.0, 100.0),
+                Point2D(160.0, 100.0),
+                25.0,
+                False,
+                HeadPose(yaw_deg=-35.0, pitch_deg=0.0, roll_deg=0.0),
+            ),
+        )
+        with pytest.raises(DetectionError, match="turned away"):
+            detector.detect_rgb(rgb, mode="sideways")
+
+        # Restore real coarse landmarks, then simulate failed pupil & oblique iris fits
+        monkeypatch.setattr(detector, "_detect_coarse_landmarks", real_coarse)
+
+        monkeypatch.setattr(det_mod, "_refine_pupil", lambda *_a, **_kw: None)
+        with pytest.raises(DetectionError, match="refined pupil"):
+            detector.detect_rgb(rgb, mode="sideways")
+
+        monkeypatch.undo()
+        monkeypatch.setattr(det_mod, "_refine_iris_oblique", lambda *_a, **_kw: None)
+        with pytest.raises(DetectionError, match="oblique iris"):
+            detector.detect_rgb(rgb, mode="sideways")

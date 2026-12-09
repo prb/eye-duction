@@ -95,6 +95,7 @@ def plot_timeline(
     trend_window_days: float | None = None,
     confidence: float = 0.95,
     precomputed_trend: LinearTrend | None = None,
+    title: str = "Right Eye Duction Score Time Series",
 ) -> LinearTrend | None:
     """Render the time-series plot with linear trend line and hurricane uncertainty cone.
 
@@ -278,7 +279,7 @@ def plot_timeline(
 
     ax.set_ylabel("Right Eye Duction Score (0 = buried, 4 = straight)")
     ax.set_xlabel("Date")
-    ax.set_title("Right Eye Pupil Axial Position Time Series", pad=22, fontweight="bold")
+    ax.set_title(title, pad=22, fontweight="bold")
 
     subtitle = (
         format_trend_summary(trend, confidence=confidence)

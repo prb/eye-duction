@@ -9,6 +9,8 @@ from dataclasses import dataclass
 MAX_SCORE = 4.0
 MIN_SCORE = 0.0
 DEFAULT_STRAIGHT_AHEAD_RATIO = 0.5
+MEAN_CORNEAL_DIAMETER_MM = 11.7
+DEFAULT_STRAIGHT_GAP_OVER_2R = 0.35
 
 
 @dataclass(frozen=True)
@@ -88,20 +90,43 @@ class EyeGeometry:
 
 @dataclass(frozen=True)
 class Calibration:
-    """Subject-specific reference calibration anchors for 0-4 axial pupil scoring.
+    """Subject-specific reference calibration anchors for 0-4 duction scoring.
 
     - straight_ahead_ratio: normalized pupil position (p / W) along L -> M when looking
-      straight forward (score = 4.0; measured from STRAIGHT reference photo).
-    - buried_pupil_ratio: normalized pupil position (p / W) at full abduction (score = 0.0;
-      measured from a mirrored OTHER_EYE reference photo). When None, defaults per-image to
-      iris_radius / W (iris edge flush with the lateral canthus).
+      straight forward (score = 4.0 in axial mode; measured from STRAIGHT reference photo).
+    - buried_pupil_ratio: normalized pupil position (p / W) at full abduction (score = 0.0 in
+      axial mode; measured from a mirrored OTHER_EYE reference photo). When None, defaults
+      per-image to iris_radius / W (iris edge flush with the lateral canthus).
     - straight_sclera_ratio: optional visible lateral conjunctiva ratio (s / W) when looking
-      straight forward, used for the secondary conjunctiva_score metric.
+      straight forward, used for the secondary conjunctiva_score metric in axial mode.
+    - straight_gap_over_2r: optional straight-ahead visible lateral conjunctiva gap normalized
+      by iris diameter (gap / (2r)), used as the 4.0 anchor in sideways-gaze mode.
     """
 
     straight_ahead_ratio: float = DEFAULT_STRAIGHT_AHEAD_RATIO
     buried_pupil_ratio: float | None = None
     straight_sclera_ratio: float | None = None
+    straight_gap_over_2r: float | None = None
+
+
+@dataclass(frozen=True)
+class SidewaysMeasurement:
+    """Derived lateral-conjunctiva abduction metrics for sideways-gaze (oblique) mode.
+
+    Normalizes directly measured visible lateral conjunctiva width (`gap_px`) by the face-on
+    iris diameter (`2 * iris_radius_px`), providing both an estimated Kestenbaum millimeter
+    readout (`11.7 * gap / (2r)`) and a 0.0-4.0 score anchored at 0 mm (0.0) and the
+    straight-ahead reference gap ratio (4.0).
+    """
+
+    gap_px: float
+    iris_radius_px: float
+    gap_over_2r: float
+    est_mm: float
+    valid_rays: int
+    total_rays: int
+    score_raw: float
+    score: float
 
 
 @dataclass(frozen=True)
@@ -220,4 +245,48 @@ def compute_duction_measurement(
         score=score,
         conjunctiva_score_raw=conjunctiva_score_raw,
         conjunctiva_score=conjunctiva_score,
+    )
+
+
+def compute_sideways_measurement(
+    gap_px: float,
+    iris_radius_px: float,
+    *,
+    valid_rays: int = 0,
+    total_rays: int = 0,
+    straight_gap_over_2r: float | None = None,
+) -> SidewaysMeasurement:
+    """Compute iris-diameter-normalized lateral conjunctiva metrics and 0-4 score.
+
+    `gap_px` is the visible lateral conjunctiva width measured outward from the lateral
+    limbus along the iris equator. Dividing by iris diameter `2 * iris_radius_px` cancels
+    camera distance and oblique eye-width foreshortening.
+    """
+    if not math.isfinite(gap_px) or gap_px < 0.0:
+        raise ValueError("gap_px must be a finite non-negative number")
+    if not math.isfinite(iris_radius_px) or iris_radius_px <= 0.0:
+        raise ValueError("iris_radius_px must be a finite positive number")
+    if valid_rays < 0 or total_rays < 0 or valid_rays > total_rays:
+        raise ValueError("valid_rays and total_rays must satisfy 0 <= valid_rays <= total_rays")
+
+    baseline = (
+        straight_gap_over_2r if straight_gap_over_2r is not None else DEFAULT_STRAIGHT_GAP_OVER_2R
+    )
+    if not math.isfinite(baseline) or baseline <= 0.0:
+        raise ValueError("straight_gap_over_2r must be a finite positive number")
+
+    gap_over_2r = gap_px / (2.0 * iris_radius_px)
+    est_mm = MEAN_CORNEAL_DIAMETER_MM * gap_over_2r
+    score_raw = MAX_SCORE * (gap_over_2r / baseline)
+    score = max(MIN_SCORE, min(MAX_SCORE, score_raw))
+
+    return SidewaysMeasurement(
+        gap_px=gap_px,
+        iris_radius_px=iris_radius_px,
+        gap_over_2r=gap_over_2r,
+        est_mm=est_mm,
+        valid_rays=valid_rays,
+        total_rays=total_rays,
+        score_raw=score_raw,
+        score=score,
     )
