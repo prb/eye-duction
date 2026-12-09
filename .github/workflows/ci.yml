@@ -1,0 +1,107 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Cancel superseded runs on PR branches; let every push to main finish.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Versioned MediaPipe model (same file as MODEL_URL in src/eye_duction/detector.py).
+  MODEL_URL: https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task
+  MODEL_SHA256: 64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff
+  # Where resolve_model_path() looks before trying to download.
+  MODEL_PATH: ~/.cache/eye-duction/face_landmarker.task
+
+jobs:
+  lint:
+    name: lint (ruff, mypy)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Install dependencies (locked)
+        run: uv sync --locked --extra dev
+
+      - name: ruff format
+        run: uv run --no-sync ruff format --check src tests
+
+      - name: ruff check
+        run: uv run --no-sync ruff check --output-format=github src tests
+
+      - name: mypy
+        run: uv run --no-sync mypy src tests
+
+  test:
+    name: test (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.12 is the requires-python floor; 3.13 matches .python-version.
+        python-version: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install MediaPipe system libraries
+        # libmediapipe.so links against EGL/GLES, which the Ubuntu runner image lacks.
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends libegl1 libgles2 libgl1
+
+      - name: Install dependencies (locked)
+        run: uv sync --locked --extra dev
+
+      - name: Check MediaPipe native dependencies
+        run: |
+          lib="$(find .venv -path '*mediapipe/tasks/c/libmediapipe.so' -print -quit)"
+          test -n "$lib" || { echo "::error::libmediapipe.so not found in .venv"; exit 1; }
+          if ldd "$lib" | grep 'not found'; then
+            echo "::error::libmediapipe.so has unresolved shared-library dependencies"
+            exit 1
+          fi
+
+      - name: Restore face landmarker model
+        id: model-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.MODEL_PATH }}
+          key: face-landmarker-${{ env.MODEL_SHA256 }}
+
+      - name: Download face landmarker model
+        if: steps.model-cache.outputs.cache-hit != 'true'
+        run: |
+          model_path="${MODEL_PATH/#\~/$HOME}"
+          mkdir -p "$(dirname "$model_path")"
+          curl --fail --silent --show-error --location --retry 3 -o "$model_path" "$MODEL_URL"
+
+      - name: Verify face landmarker model checksum
+        run: |
+          model_path="${MODEL_PATH/#\~/$HOME}"
+          echo "$MODEL_SHA256  $model_path" | sha256sum --check --strict
+
+      - name: pytest
+        run: uv run --no-sync pytest

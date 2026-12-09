@@ -115,6 +115,8 @@ uv run --extra dev ruff check src tests
 uv run --extra dev mypy src tests
 ```
 
+CI (`.github/workflows/ci.yml`) runs the same `ruff format --check`, `ruff check`, and `mypy` steps, plus `pytest` on Python 3.12 and 3.13, on every pull request and push to `main`, installing exactly what `uv.lock` specifies. It downloads the MediaPipe face landmarker model from a versioned URL and checks its SHA-256 before the tests run. Locally, the model is downloaded to `~/.cache/eye-duction/` on first use.
+
 ## Note on Privacy
 
 Selfie photos taken on a phone typically include GPS coordinates and device metadata in EXIF/XMP chunks. Avoid committing personal photos in `images/` or `reference/` to a public repository.
