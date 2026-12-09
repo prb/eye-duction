@@ -9,10 +9,14 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from eye_duction.geometry import (
+    MAX_SCORE,
+    MEAN_CORNEAL_DIAMETER_MM,
+    MIN_SCORE,
     Calibration,
     EyeGeometry,
     Point2D,
     compute_duction_measurement,
+    compute_sideways_measurement,
     extract_head_pose_euler,
 )
 
@@ -341,3 +345,73 @@ def test_extract_head_pose_identity_and_validation() -> None:
 
     with pytest.raises(ValueError, match="non-finite"):
         extract_head_pose_euler([[float("nan"), 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+
+
+@given(
+    gap_px=st.floats(min_value=0.0, max_value=120.0, allow_nan=False, allow_infinity=False),
+    iris_r=st.floats(min_value=5.0, max_value=100.0, allow_nan=False, allow_infinity=False),
+    scale=st.floats(min_value=0.2, max_value=5.0, allow_nan=False, allow_infinity=False),
+    baseline=st.floats(min_value=0.15, max_value=0.80, allow_nan=False, allow_infinity=False),
+)
+def test_sideways_measurement_scale_invariance_and_bounds(
+    gap_px: float,
+    iris_r: float,
+    scale: float,
+    baseline: float,
+) -> None:
+    """Scaling gap_px and iris_radius_px identically leaves gap/(2r), mm, and score invariant."""
+    m1 = compute_sideways_measurement(
+        gap_px, iris_r, valid_rays=7, total_rays=9, straight_gap_over_2r=baseline
+    )
+    m2 = compute_sideways_measurement(
+        gap_px * scale, iris_r * scale, valid_rays=7, total_rays=9, straight_gap_over_2r=baseline
+    )
+
+    assert math.isclose(m1.gap_over_2r, m2.gap_over_2r, rel_tol=1e-9, abs_tol=1e-12)
+    assert math.isclose(m1.est_mm, m2.est_mm, rel_tol=1e-9, abs_tol=1e-12)
+    assert math.isclose(m1.score_raw, m2.score_raw, rel_tol=1e-9, abs_tol=1e-12)
+    assert math.isclose(m1.score, m2.score, rel_tol=1e-9, abs_tol=1e-12)
+    assert MIN_SCORE <= m1.score <= MAX_SCORE
+    assert math.isclose(m1.est_mm, MEAN_CORNEAL_DIAMETER_MM * m1.gap_over_2r, rel_tol=1e-9)
+
+
+@given(
+    iris_r=st.floats(min_value=10.0, max_value=80.0, allow_nan=False, allow_infinity=False),
+    baseline=st.floats(min_value=0.20, max_value=0.60, allow_nan=False, allow_infinity=False),
+    gap1=st.floats(min_value=0.0, max_value=60.0, allow_nan=False, allow_infinity=False),
+    gap2=st.floats(min_value=0.0, max_value=60.0, allow_nan=False, allow_infinity=False),
+)
+def test_sideways_measurement_anchors_and_monotonicity(
+    iris_r: float,
+    baseline: float,
+    gap1: float,
+    gap2: float,
+) -> None:
+    """Sideways score is 0 at gap=0, 4 at gap=baseline*2r, and monotonic in gap_px."""
+    m_zero = compute_sideways_measurement(0.0, iris_r, straight_gap_over_2r=baseline)
+    assert m_zero.score == 0.0
+    assert m_zero.est_mm == 0.0
+
+    m_straight = compute_sideways_measurement(
+        baseline * 2.0 * iris_r, iris_r, straight_gap_over_2r=baseline
+    )
+    assert math.isclose(m_straight.score, MAX_SCORE, abs_tol=1e-9)
+    assert math.isclose(m_straight.score_raw, MAX_SCORE, abs_tol=1e-9)
+
+    lo, hi = (gap1, gap2) if gap1 <= gap2 else (gap2, gap1)
+    m_lo = compute_sideways_measurement(lo, iris_r, straight_gap_over_2r=baseline)
+    m_hi = compute_sideways_measurement(hi, iris_r, straight_gap_over_2r=baseline)
+    assert m_lo.score <= m_hi.score + 1e-12
+    assert m_lo.est_mm <= m_hi.est_mm + 1e-12
+
+
+def test_sideways_measurement_validation() -> None:
+    """Invalid sideways inputs raise ValueError."""
+    with pytest.raises(ValueError, match="gap_px"):
+        compute_sideways_measurement(-1.0, 25.0)
+    with pytest.raises(ValueError, match="iris_radius_px"):
+        compute_sideways_measurement(5.0, 0.0)
+    with pytest.raises(ValueError, match="valid_rays"):
+        compute_sideways_measurement(5.0, 25.0, valid_rays=10, total_rays=9)
+    with pytest.raises(ValueError, match="straight_gap_over_2r"):
+        compute_sideways_measurement(5.0, 25.0, straight_gap_over_2r=0.0)

@@ -10,6 +10,7 @@ import math
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 import cv2
 import mediapipe as mp
@@ -25,7 +26,9 @@ from eye_duction.geometry import (
     EyeGeometry,
     HeadPose,
     Point2D,
+    SidewaysMeasurement,
     compute_duction_measurement,
+    compute_sideways_measurement,
     extract_head_pose_euler,
 )
 
@@ -45,8 +48,34 @@ _MP_RIGHT_IRIS_CENTER = 468
 _MP_RIGHT_IRIS_RING = (469, 470, 471, 472)
 
 
+MeasurementMode = Literal["axial", "sideways"]
+
+_SIDEWAYS_MIN_VALID_RAYS = 3
+_SIDEWAYS_MIN_RAY_SPAN_PX = 2.0
+
+
 class DetectionError(RuntimeError):
     """Raised when the eye or its key landmarks cannot be reliably detected."""
+
+
+@dataclass(frozen=True)
+class EquatorRaySpan:
+    """Single horizontal equator ray measured outward from the lateral limbus (ROI coords)."""
+
+    y_offset_px: float
+    start_s_px: float
+    end_s_px: float
+    valid: bool
+
+
+@dataclass(frozen=True)
+class SidewaysDetectionDetails:
+    """Sideways-gaze conjunctiva measurement and per-ray geometry for overlay rendering."""
+
+    measurement: SidewaysMeasurement
+    ray_spans: tuple[EquatorRaySpan, ...]
+    axis_u: tuple[float, float]  # lateral -> medial unit vector
+    axis_n: tuple[float, float]  # downward perpendicular unit vector
 
 
 @dataclass(frozen=True)
@@ -64,6 +93,7 @@ class EyeDetectionResult:
     lateral_sclera_area_ratio: float
     roi_bounds: tuple[int, int, int, int]  # (x0, y0, x1, y1) in original image coords
     fissure_mask_roi: NDArray[np.uint8] | None
+    sideways: SidewaysDetectionDetails | None = None
 
 
 def resolve_model_path(explicit_path: Path | None = None, *, allow_download: bool = True) -> Path:
@@ -379,6 +409,259 @@ def _refine_fissure_and_canthi(
     return final_lat, final_med, lat_ok, med_ok, fissure_mask, lateral_sclera_area_ratio
 
 
+def _refine_iris_oblique(
+    red_clean: NDArray[np.uint8],
+    pupil_roi: Point2D,
+    pupil_r: float,
+    mp_eye_width: float,
+) -> tuple[Point2D, float] | None:
+    """Fit iris circle for oblique sideways-gaze views (radius up to 0.30 * mp_eye_width).
+
+    Combines the always-visible medial arc (-35..+45 deg) with lower (55..125 deg) and
+    lateral (150..215 deg) arcs so foreshortened eye width never truncates the face-on iris
+    and buried lateral limbi do not pull the fitted circle off-center.
+    """
+    rh, rw = red_clean.shape[:2]
+    red_f = _as_f32(cv2.GaussianBlur(red_clean.astype(np.float32), (3, 3), 0.8))
+
+    m_ang = np.deg2rad(np.linspace(-35.0, 45.0, 40))
+    l_ang = np.deg2rad(np.linspace(150.0, 215.0, 32))
+    b_ang = np.deg2rad(np.linspace(55.0, 125.0, 32))
+    cos_m, sin_m = np.cos(m_ang), np.sin(m_ang)
+    cos_l, sin_l = np.cos(l_ang), np.sin(l_ang)
+    cos_b, sin_b = np.cos(b_ang), np.sin(b_ang)
+
+    r_min = max(int(pupil_r * 1.9), int(mp_eye_width * 0.17))
+    r_max = int(mp_eye_width * 0.30)
+    if r_max <= r_min + 2:
+        return None
+
+    radii = np.arange(max(3, r_min - 2), r_max + 3, 1.0)
+    delta = max(4, round(mp_eye_width * 0.045))
+
+    best_score = -1e9
+    best_result: tuple[Point2D, float] | None = None
+
+    for dy in range(-delta, delta + 1):
+        for dx in range(-delta, delta + 1):
+            icx = pupil_roi.x + dx
+            icy = pupil_roi.y + dy
+
+            xm = np.clip(np.round(icx + radii[:, None] * cos_m[None, :]).astype(int), 0, rw - 1)
+            ym = np.clip(np.round(icy + radii[:, None] * sin_m[None, :]).astype(int), 0, rh - 1)
+            rm = np.median(red_f[ym, xm], axis=1)
+
+            xl = np.clip(np.round(icx + radii[:, None] * cos_l[None, :]).astype(int), 0, rw - 1)
+            yl = np.clip(np.round(icy + radii[:, None] * sin_l[None, :]).astype(int), 0, rh - 1)
+            rl = np.median(red_f[yl, xl], axis=1)
+
+            xb = np.clip(np.round(icx + radii[:, None] * cos_b[None, :]).astype(int), 0, rw - 1)
+            yb = np.clip(np.round(icy + radii[:, None] * sin_b[None, :]).astype(int), 0, rh - 1)
+            rb = np.median(red_f[yb, xb], axis=1)
+
+            for k in range(2, len(radii) - 2):
+                rc = float(radii[k])
+                if rc < r_min or rc > r_max:
+                    continue
+                gm = float(rm[k + 1 : k + 3].mean() - rm[k - 2 : k].mean())
+                if gm <= 10.0:
+                    continue
+                gl = float(rl[k + 1 : k + 3].mean() - rl[k - 2 : k].mean())
+                gb = float(rb[k + 1 : k + 3].mean() - rb[k - 2 : k].mean())
+                penalty = 0.6 * math.hypot(dx, dy)
+                score = gm + 0.65 * max(0.0, gl) + 0.45 * max(0.0, gb) - penalty
+                if score > best_score:
+                    best_score = score
+                    best_result = (Point2D(icx, icy), rc)
+
+    return best_result
+
+
+def _measure_two_valley_conjunctiva(
+    roi_clean_bgr: NDArray[np.uint8],
+    mp_lat_roi: Point2D,
+    mp_med_roi: Point2D,
+    iris_roi: Point2D,
+    iris_radius: float,
+    *,
+    straight_gap_over_2r: float | None = None,
+) -> SidewaysDetectionDetails:
+    """Measure visible lateral conjunctiva via exposure- and WB-invariant Two-Valley topology.
+
+    Uses the always-visible medial sclera as an in-frame white-balance and reflectance card
+    (`R_n = R / ms_R`, `G_n = G / ms_G`, `B_n = B / ms_B`), then sweeps 9 parallel rays along
+    the iris equator band (`[-0.04r, +0.19r]`) checking for a bright, cool sclera hill bounded
+    by Valley 1 (lateral limbus) and Valley 2 (dark lateral canthus crease).
+    """
+    rh, rw = roi_clean_bgr.shape[:2]
+
+    b_raw = _as_f32(cv2.GaussianBlur(roi_clean_bgr[:, :, 0].astype(np.float32), (3, 3), 0.7))
+    g_raw = _as_f32(cv2.GaussianBlur(roi_clean_bgr[:, :, 1].astype(np.float32), (3, 3), 0.7))
+    r_raw = _as_f32(cv2.GaussianBlur(roi_clean_bgr[:, :, 2].astype(np.float32), (3, 3), 0.7))
+
+    dx = mp_med_roi.x - mp_lat_roi.x
+    dy = mp_med_roi.y - mp_lat_roi.y
+    ew = max(1.0, math.hypot(dx, dy))
+    ux, uy = dx / ew, dy / ew
+    nx, ny = -uy, ux
+    if ny < 0.0:
+        nx, ny = -nx, -ny
+
+    # 1. Sample the always-visible medial sclera patch as our in-frame white-balance reference.
+    ic_to_med = (mp_med_roi.x - iris_roi.x) * ux + (mp_med_roi.y - iris_roi.y) * uy
+    ms_end = min(1.80 * iris_radius, max(1.20 * iris_radius, ic_to_med - 0.25 * iris_radius))
+    ms_s = np.arange(1.12 * iris_radius, max(1.15 * iris_radius, ms_end), 1.0)
+    ms_r_chunks: list[NDArray[np.float32]] = []
+    ms_g_chunks: list[NDArray[np.float32]] = []
+    ms_b_chunks: list[NDArray[np.float32]] = []
+    for ms_y_off in np.linspace(-0.05 * iris_radius, 0.20 * iris_radius, 5):
+        xs = np.clip(np.round(iris_roi.x + ms_y_off * nx + ms_s * ux).astype(int), 0, rw - 1)
+        ys = np.clip(np.round(iris_roi.y + ms_y_off * ny + ms_s * uy).astype(int), 0, rh - 1)
+        ms_r_chunks.append(r_raw[ys, xs])
+        ms_g_chunks.append(g_raw[ys, xs])
+        ms_b_chunks.append(b_raw[ys, xs])
+
+    ms_r_all = np.concatenate(ms_r_chunks)
+    ms_g_all = np.concatenate(ms_g_chunks)
+    ms_b_all = np.concatenate(ms_b_chunks)
+    ms_lum = 0.299 * ms_r_all + 0.587 * ms_g_all + 0.114 * ms_b_all
+    bright_mask = ms_lum >= np.median(ms_lum)
+    ms_r = max(15.0, float(np.median(ms_r_all[bright_mask])))
+    ms_g = max(15.0, float(np.median(ms_g_all[bright_mask])))
+    ms_b = max(15.0, float(np.median(ms_b_all[bright_mask])))
+
+    # 2. White-balanced, exposure-normalized reflectance (medial sclera = (1, 1, 1)).
+    r_n = r_raw / ms_r
+    g_n = g_raw / ms_g
+    b_n = b_raw / ms_b
+
+    w_n = np.minimum(np.minimum(r_n, g_n), b_n)
+    rg_diff = r_n - g_n
+    rb_diff = r_n - b_n
+
+    skin_y0 = min(rh - 1, int(rh * 0.80))
+    skin_rg = float(np.median(rg_diff[skin_y0:, :]))
+    skin_rb = float(np.median(rb_diff[skin_y0:, :]))
+    skin_norm2 = max(0.01, skin_rg * skin_rg + skin_rb * skin_rb)
+
+    ic_to_lat = (iris_roi.x - mp_lat_roi.x) * ux + (iris_roi.y - mp_lat_roi.y) * uy
+    max_s = min(2.5 * iris_radius, max(1.65 * iris_radius, ic_to_lat + 0.55 * iris_radius))
+    s_grid = np.arange(0.80 * iris_radius, max_s, 0.5)
+    y_offsets = np.linspace(-0.04 * iris_radius, 0.19 * iris_radius, 9)
+
+    ray_spans: list[EquatorRaySpan] = []
+    for y_off_f in y_offsets:
+        y_off = float(y_off_f)
+        bx = iris_roi.x + y_off * nx
+        by = iris_roi.y + y_off * ny
+        xs = np.clip(np.round(bx - s_grid * ux).astype(int), 0, rw - 1)
+        ys = np.clip(np.round(by - s_grid * uy).astype(int), 0, rh - 1)
+
+        w_prof = w_n[ys, xs]
+        rg_prof = rg_diff[ys, xs]
+        rb_prof = rb_diff[ys, xs]
+        t_skin = (rg_prof * skin_rg + rb_prof * skin_rb) / skin_norm2
+
+        r_edge = math.sqrt(max(0.0, iris_radius * iris_radius - y_off * y_off))
+
+        # Valley 1: dark lateral limbus trough near r_edge
+        v1_mask = (s_grid >= r_edge - 0.16 * iris_radius) & (s_grid <= r_edge + 0.06 * iris_radius)
+        if not np.any(v1_mask):
+            ray_spans.append(EquatorRaySpan(y_off, 0.0, 0.0, False))
+            continue
+        v1_indices = np.where(v1_mask)[0]
+        v1_idx = int(v1_indices[int(np.argmin(w_prof[v1_indices]))])
+        w_v1 = float(w_prof[v1_idx])
+
+        cool_enough = (t_skin <= 0.62) & (rb_prof <= 0.65 * max(0.08, skin_rb))
+
+        # Sclera must rise immediately outside the lateral limbus (prevents jumping lid crease)
+        max_start_s = r_edge + max(2.5, 0.09 * iris_radius)
+        start_idx: int | None = None
+        for idx in range(v1_idx + 1, len(s_grid)):
+            if float(s_grid[idx]) > max_start_s:
+                break
+            if float(w_prof[idx]) >= w_v1 + 0.065 and bool(cool_enough[idx]):
+                start_idx = idx
+                break
+
+        if start_idx is None:
+            ray_spans.append(EquatorRaySpan(y_off, 0.0, 0.0, False))
+            continue
+
+        # Walk across the sclera hill until exiting cool sclera or plunging into Valley 2
+        peak_w = float(w_prof[start_idx])
+        peak_idx = start_idx
+        last_cool_idx = start_idx
+        cool_miss = 0
+        exit_idx = len(s_grid) - 1
+
+        for idx in range(start_idx, len(s_grid)):
+            wv = float(w_prof[idx])
+            if bool(cool_enough[idx]):
+                cool_miss = 0
+                if wv > peak_w:
+                    peak_w = wv
+                    peak_idx = idx
+                if wv >= w_v1 + 0.35 * (peak_w - w_v1):
+                    last_cool_idx = idx
+                else:
+                    exit_idx = idx
+                    break
+            else:
+                cool_miss += 1
+                if cool_miss >= 4:
+                    exit_idx = idx
+                    break
+
+        # Valley 2 check: real sclera drops into a dark canthus trough rather than climbing skin
+        look_end = min(
+            len(s_grid),
+            max(exit_idx + 1, last_cool_idx + max(10, int(0.30 * iris_radius / 0.5))),
+        )
+        min_after_peak = float(np.min(w_prof[peak_idx:look_end]))
+        rise = peak_w - w_v1
+        if (peak_w - min_after_peak) < max(0.060, 0.25 * rise):
+            ray_spans.append(EquatorRaySpan(y_off, 0.0, 0.0, False))
+            continue
+
+        half_rise = w_v1 + 0.5 * rise
+        s_start = float(s_grid[start_idx])
+        for k in range(v1_idx, start_idx + 1):
+            if float(w_prof[k]) >= half_rise:
+                s_start = float(s_grid[k])
+                break
+        s_start = max(s_start, r_edge - 1.0)
+        s_end = float(s_grid[last_cool_idx])
+        span = max(0.0, s_end - s_start)
+        ray_spans.append(
+            EquatorRaySpan(
+                y_offset_px=y_off,
+                start_s_px=s_start,
+                end_s_px=s_end,
+                valid=span >= _SIDEWAYS_MIN_RAY_SPAN_PX,
+            )
+        )
+
+    all_widths = [max(0.0, r.end_s_px - r.start_s_px) if r.valid else 0.0 for r in ray_spans]
+    valid_rays = sum(1 for r in ray_spans if r.valid)
+    gap_px = float(np.percentile(all_widths, 75)) if valid_rays >= _SIDEWAYS_MIN_VALID_RAYS else 0.0
+
+    measurement = compute_sideways_measurement(
+        gap_px=gap_px,
+        iris_radius_px=iris_radius,
+        valid_rays=valid_rays,
+        total_rays=len(ray_spans),
+        straight_gap_over_2r=straight_gap_over_2r,
+    )
+    return SidewaysDetectionDetails(
+        measurement=measurement,
+        ray_spans=tuple(ray_spans),
+        axis_u=(ux, uy),
+        axis_n=(nx, ny),
+    )
+
+
 class RightEyeDetector:
     """Detect right-eye landmarks and compute abduction metrics."""
 
@@ -486,6 +769,7 @@ class RightEyeDetector:
         rgb: NDArray[np.uint8],
         *,
         calibration: Calibration | None = None,
+        mode: MeasurementMode = "axial",
     ) -> EyeDetectionResult:
         """Analyze an RGB image array and return refined eye geometry and duction score."""
         h, w = rgb.shape[:2]
@@ -521,7 +805,13 @@ class RightEyeDetector:
             pupil_r = mp_iris_r * 0.3
             pupil_refined = False
 
-        iris_res = _refine_iris(red_clean, pupil_roi, pupil_r, mp_eye_width)
+        if mode == "sideways":
+            iris_res = _refine_iris_oblique(red_clean, pupil_roi, pupil_r, mp_eye_width)
+            if iris_res is None:
+                iris_res = _refine_iris(red_clean, pupil_roi, pupil_r, mp_eye_width)
+        else:
+            iris_res = _refine_iris(red_clean, pupil_roi, pupil_r, mp_eye_width)
+
         if iris_res is not None:
             iris_roi, iris_r = iris_res
             iris_refined = True
@@ -530,23 +820,42 @@ class RightEyeDetector:
             iris_r = mp_iris_r
             iris_refined = False
 
-        (
-            lat_roi,
-            med_roi,
-            lat_refined,
-            med_refined,
-            fissure_mask,
-            lateral_sclera_area_ratio,
-        ) = _refine_fissure_and_canthi(
-            roi_clean=roi_clean,
-            mp_lat_roi=mp_lat_roi,
-            mp_med_roi=mp_med_roi,
-            pupil_roi=pupil_roi,
-            iris_roi=iris_roi,
-            iris_radius=iris_r,
-            mp_eye_width=mp_eye_width,
-            full_face=full_face,
-        )
+        active_cal = calibration if calibration is not None else self.calibration
+        sideways_details: SidewaysDetectionDetails | None = None
+
+        if mode == "sideways":
+            lat_roi = mp_lat_roi
+            med_roi = mp_med_roi
+            lat_refined = False
+            med_refined = False
+            fissure_mask: NDArray[np.uint8] | None = None
+            lateral_sclera_area_ratio = 0.0
+            sideways_details = _measure_two_valley_conjunctiva(
+                roi_clean_bgr=roi_clean,
+                mp_lat_roi=mp_lat_roi,
+                mp_med_roi=mp_med_roi,
+                iris_roi=iris_roi,
+                iris_radius=iris_r,
+                straight_gap_over_2r=active_cal.straight_gap_over_2r,
+            )
+        else:
+            (
+                lat_roi,
+                med_roi,
+                lat_refined,
+                med_refined,
+                fissure_mask,
+                lateral_sclera_area_ratio,
+            ) = _refine_fissure_and_canthi(
+                roi_clean=roi_clean,
+                mp_lat_roi=mp_lat_roi,
+                mp_med_roi=mp_med_roi,
+                pupil_roi=pupil_roi,
+                iris_roi=iris_roi,
+                iris_radius=iris_r,
+                mp_eye_width=mp_eye_width,
+                full_face=full_face,
+            )
 
         geometry = EyeGeometry(
             lateral_canthus=Point2D(lat_roi.x + x0, lat_roi.y + y0),
@@ -556,8 +865,27 @@ class RightEyeDetector:
             iris_center=Point2D(iris_roi.x + x0, iris_roi.y + y0),
             iris_radius=iris_r,
         )
-        active_cal = calibration if calibration is not None else self.calibration
-        measurement = compute_duction_measurement(geometry, calibration=active_cal)
+
+        if sideways_details is not None:
+            try:
+                measurement = compute_duction_measurement(geometry, calibration=active_cal)
+            except ValueError:
+                sw_m = sideways_details.measurement
+                measurement = DuctionMeasurement(
+                    eye_width_px=mp_eye_width,
+                    pupil_offset_px=0.0,
+                    pupil_rel_pos=0.0,
+                    iris_radius_px=iris_r,
+                    iris_width_ratio=(2.0 * iris_r) / mp_eye_width,
+                    lateral_sclera_px=sw_m.gap_px,
+                    lateral_sclera_ratio=sw_m.gap_px / mp_eye_width,
+                    score_raw=sw_m.score_raw,
+                    score=sw_m.score,
+                    conjunctiva_score_raw=sw_m.score_raw,
+                    conjunctiva_score=sw_m.score,
+                )
+        else:
+            measurement = compute_duction_measurement(geometry, calibration=active_cal)
 
         return EyeDetectionResult(
             geometry=geometry,
@@ -571,6 +899,7 @@ class RightEyeDetector:
             lateral_sclera_area_ratio=lateral_sclera_area_ratio,
             roi_bounds=(x0, y0, x1, y1),
             fissure_mask_roi=fissure_mask,
+            sideways=sideways_details,
         )
 
     def detect_file(
@@ -579,10 +908,11 @@ class RightEyeDetector:
         *,
         mirrored: bool = False,
         calibration: Calibration | None = None,
+        mode: MeasurementMode = "axial",
     ) -> EyeDetectionResult:
         """Load an image file and analyze the right eye."""
         rgb = load_image_rgb(path, mirrored=mirrored)
-        return self.detect_rgb(rgb, calibration=calibration)
+        return self.detect_rgb(rgb, calibration=calibration, mode=mode)
 
 
 def calibrate_from_references(
@@ -591,17 +921,21 @@ def calibrate_from_references(
     straight_path: Path | None = None,
     other_eye_path: Path | None = None,
     mirrored: bool = False,
+    mode: MeasurementMode = "axial",
 ) -> Calibration:
     """Derive subject-specific calibration anchors from STRAIGHT and/or OTHER_EYE photos.
 
     - straight_path: full-face or right-eye straight-ahead image. When both eyes are visible,
       averages the right eye and horizontally mirrored left eye to cancel minor head yaw.
+      In ``sideways`` mode, also measures the straight-ahead lateral conjunctiva ratio
+      ``gap / (2r)`` used as the 4.0 anchor.
     - other_eye_path: photo of the subject's left eye fully abducted to its lateral canthus;
-      horizontally flipped so it acts as a score = 0.0 reference for the right eye.
+      horizontally flipped so it acts as a score = 0.0 reference in ``axial`` mode.
     """
     straight_pupil = DEFAULT_STRAIGHT_AHEAD_RATIO
     straight_sclera: float | None = None
     buried_pupil: float | None = None
+    straight_gap_over_2r: float | None = None
 
     if straight_path is not None:
         right_res = detector.detect_file(straight_path, mirrored=mirrored)
@@ -614,6 +948,20 @@ def calibrate_from_references(
         straight_pupil = float(np.mean(pupil_vals))
         straight_sclera = float(np.mean(sclera_vals))
 
+        if mode == "sideways":
+            sw_right = detector.detect_file(straight_path, mirrored=mirrored, mode="sideways")
+            gap_vals: list[float] = []
+            if sw_right.sideways is not None and sw_right.sideways.measurement.gap_over_2r > 0.0:
+                gap_vals.append(sw_right.sideways.measurement.gap_over_2r)
+            if sw_right.full_face:
+                sw_left = detector.detect_file(
+                    straight_path, mirrored=not mirrored, mode="sideways"
+                )
+                if sw_left.sideways is not None and sw_left.sideways.measurement.gap_over_2r > 0.0:
+                    gap_vals.append(sw_left.sideways.measurement.gap_over_2r)
+            if gap_vals:
+                straight_gap_over_2r = float(np.mean(gap_vals))
+
     if other_eye_path is not None:
         other_res = detector.detect_file(other_eye_path, mirrored=not mirrored)
         buried_pupil = other_res.measurement.pupil_rel_pos
@@ -622,6 +970,7 @@ def calibrate_from_references(
         straight_ahead_ratio=straight_pupil,
         straight_sclera_ratio=straight_sclera,
         buried_pupil_ratio=buried_pupil,
+        straight_gap_over_2r=straight_gap_over_2r,
     )
 
 
@@ -633,7 +982,7 @@ def render_debug_overlay(
     max_yaw_deg: float | None = None,
     label: str = "",
 ) -> NDArray[np.uint8]:
-    """Render a zoomed verification image (BGR) with axial 0-4 ruler ticks and pupil projection."""
+    """Render a zoomed verification image (BGR) for either axial or sideways-gaze mode."""
     x0, y0, x1, y1 = result.roi_bounds
     crop_bgr = _as_u8(cv2.cvtColor(rgb[y0:y1, x0:x1], cv2.COLOR_RGB2BGR)).copy()
 
@@ -645,7 +994,7 @@ def render_debug_overlay(
     pup = (geom.pupil_center.x - x0, geom.pupil_center.y - y0)
     iri = (geom.iris_center.x - x0, geom.iris_center.y - y0)
 
-    # Upscale first so ruler ticks, drop line, and labels render sharply
+    # Upscale first so ruler ticks, rays, drop line, and labels render sharply
     ch, cw = crop_bgr.shape[:2]
     scale = max(1.0, 640.0 / max(cw, 1))
     if scale > 1.0:
@@ -660,66 +1009,113 @@ def render_debug_overlay(
     def _pt(p: tuple[float, float]) -> tuple[int, int]:
         return (round(p[0] * scale), round(p[1] * scale))
 
-    # Full L -> M axial line
-    cv2.line(crop_bgr, _pt(lat), _pt(med), (210, 210, 210), 1, cv2.LINE_AA)
+    if result.sideways is not None:
+        sw = result.sideways
+        sw_m = sw.measurement
+        ux, uy = sw.axis_u
+        nx, ny = sw.axis_n
 
-    dx = med[0] - lat[0]
-    dy = med[1] - lat[1]
-    ux = dx / meas.eye_width_px
-    uy = dy / meas.eye_width_px
-    # Unit normal pointing downward in image coordinates
-    nx, ny = -uy, ux
-    if ny < 0.0:
-        nx, ny = -nx, -ny
-
-    # Draw calibrated 0..4 ruler along the axial line
-    zero_rel = (
-        calibration.buried_pupil_ratio
-        if calibration is not None and calibration.buried_pupil_ratio is not None
-        else (geom.iris_radius / meas.eye_width_px)
-    )
-    four_rel = (
-        calibration.straight_ahead_ratio
-        if calibration is not None
-        else DEFAULT_STRAIGHT_AHEAD_RATIO
-    )
-    p0 = (lat[0] + zero_rel * meas.eye_width_px * ux, lat[1] + zero_rel * meas.eye_width_px * uy)
-    p4 = (lat[0] + four_rel * meas.eye_width_px * ux, lat[1] + four_rel * meas.eye_width_px * uy)
-    cv2.line(crop_bgr, _pt(p0), _pt(p4), (0, 200, 255), 2, cv2.LINE_AA)
-
-    for tick in range(5):
-        rel = zero_rel + (tick / 4.0) * (four_rel - zero_rel)
-        tx = lat[0] + rel * meas.eye_width_px * ux
-        ty = lat[1] + rel * meas.eye_width_px * uy
-        half_tick = 4.5 if tick in (0, 4) else 3.0
-        t_top = (tx - half_tick * nx, ty - half_tick * ny)
-        t_bot = (tx + half_tick * nx, ty + half_tick * ny)
-        cv2.line(crop_bgr, _pt(t_top), _pt(t_bot), (0, 200, 255), 2, cv2.LINE_AA)
-        lbl_pt = _pt((tx + 12.0 * nx - 2.0 * ux, ty + 12.0 * ny))
-        cv2.putText(
-            crop_bgr,
-            str(tick),
-            lbl_pt,
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.42,
-            (0, 220, 255),
-            1,
-            cv2.LINE_AA,
+        # Iris circle (green), pupil circle (yellow), pupil center (red)
+        cv2.circle(crop_bgr, _pt(iri), round(geom.iris_radius * scale), (0, 220, 0), 2, cv2.LINE_AA)
+        cv2.circle(
+            crop_bgr, _pt(pup), round(geom.pupil_radius * scale), (0, 255, 255), 1, cv2.LINE_AA
         )
+        cv2.circle(crop_bgr, _pt(pup), 3, (0, 0, 255), -1, cv2.LINE_AA)
 
-    # Perpendicular projection line from pupil center onto the axial line
-    proj = (lat[0] + meas.pupil_offset_px * ux, lat[1] + meas.pupil_offset_px * uy)
-    cv2.line(crop_bgr, _pt(pup), _pt(proj), (0, 0, 255), 2, cv2.LINE_AA)
-    cv2.circle(crop_bgr, _pt(proj), 5, (0, 0, 255), -1, cv2.LINE_AA)
+        # Draw orange equator-ray wedge when consensus is reached (keeps 0.0 mm overlays clean)
+        if sw_m.valid_rays >= _SIDEWAYS_MIN_VALID_RAYS:
+            for ray in sw.ray_spans:
+                if ray.valid:
+                    bx = iri[0] + ray.y_offset_px * nx
+                    by = iri[1] + ray.y_offset_px * ny
+                    p_start = (bx - ray.start_s_px * ux, by - ray.start_s_px * uy)
+                    p_end = (bx - ray.end_s_px * ux, by - ray.end_s_px * uy)
+                    cv2.line(crop_bgr, _pt(p_start), _pt(p_end), (0, 180, 255), 2, cv2.LINE_AA)
 
-    # Subtle iris circle (green), pupil circle (yellow), pupil center (red)
-    cv2.circle(crop_bgr, _pt(iri), round(geom.iris_radius * scale), (0, 220, 0), 1, cv2.LINE_AA)
-    cv2.circle(crop_bgr, _pt(pup), round(geom.pupil_radius * scale), (0, 255, 255), 2, cv2.LINE_AA)
-    cv2.circle(crop_bgr, _pt(pup), 4, (0, 0, 255), -1, cv2.LINE_AA)
+        line1 = f"Score: {sw_m.score:.2f} / 4.00 (raw {sw_m.score_raw:.2f})"
+        line2 = (
+            f"Gap: {sw_m.est_mm:.1f} mm ({sw_m.gap_px:.1f} px, {sw_m.gap_over_2r:.3f} x 2r)  |  "
+            f"Iris R: {sw_m.iris_radius_px:.1f} px  |  Rays: {sw_m.valid_rays}/{sw_m.total_rays}"
+        )
+    else:
+        # Full L -> M axial line
+        cv2.line(crop_bgr, _pt(lat), _pt(med), (210, 210, 210), 1, cv2.LINE_AA)
 
-    # Lateral (blue) and medial (magenta) canthi
-    cv2.circle(crop_bgr, _pt(lat), 6, (255, 80, 0), -1, cv2.LINE_AA)
-    cv2.circle(crop_bgr, _pt(med), 6, (255, 0, 255), -1, cv2.LINE_AA)
+        dx = med[0] - lat[0]
+        dy = med[1] - lat[1]
+        ux = dx / meas.eye_width_px
+        uy = dy / meas.eye_width_px
+        # Unit normal pointing downward in image coordinates
+        nx, ny = -uy, ux
+        if ny < 0.0:
+            nx, ny = -nx, -ny
+
+        # Draw calibrated 0..4 ruler along the axial line
+        zero_rel = (
+            calibration.buried_pupil_ratio
+            if calibration is not None and calibration.buried_pupil_ratio is not None
+            else (geom.iris_radius / meas.eye_width_px)
+        )
+        four_rel = (
+            calibration.straight_ahead_ratio
+            if calibration is not None
+            else DEFAULT_STRAIGHT_AHEAD_RATIO
+        )
+        p0 = (
+            lat[0] + zero_rel * meas.eye_width_px * ux,
+            lat[1] + zero_rel * meas.eye_width_px * uy,
+        )
+        p4 = (
+            lat[0] + four_rel * meas.eye_width_px * ux,
+            lat[1] + four_rel * meas.eye_width_px * uy,
+        )
+        cv2.line(crop_bgr, _pt(p0), _pt(p4), (0, 200, 255), 2, cv2.LINE_AA)
+
+        for tick in range(5):
+            rel = zero_rel + (tick / 4.0) * (four_rel - zero_rel)
+            tx = lat[0] + rel * meas.eye_width_px * ux
+            ty = lat[1] + rel * meas.eye_width_px * uy
+            half_tick = 4.5 if tick in (0, 4) else 3.0
+            t_top = (tx - half_tick * nx, ty - half_tick * ny)
+            t_bot = (tx + half_tick * nx, ty + half_tick * ny)
+            cv2.line(crop_bgr, _pt(t_top), _pt(t_bot), (0, 200, 255), 2, cv2.LINE_AA)
+            lbl_pt = _pt((tx + 12.0 * nx - 2.0 * ux, ty + 12.0 * ny))
+            cv2.putText(
+                crop_bgr,
+                str(tick),
+                lbl_pt,
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.42,
+                (0, 220, 255),
+                1,
+                cv2.LINE_AA,
+            )
+
+        # Perpendicular projection line from pupil center onto the axial line
+        proj = (lat[0] + meas.pupil_offset_px * ux, lat[1] + meas.pupil_offset_px * uy)
+        cv2.line(crop_bgr, _pt(pup), _pt(proj), (0, 0, 255), 2, cv2.LINE_AA)
+        cv2.circle(crop_bgr, _pt(proj), 5, (0, 0, 255), -1, cv2.LINE_AA)
+
+        # Subtle iris circle (green), pupil circle (yellow), pupil center (red)
+        cv2.circle(crop_bgr, _pt(iri), round(geom.iris_radius * scale), (0, 220, 0), 1, cv2.LINE_AA)
+        cv2.circle(
+            crop_bgr, _pt(pup), round(geom.pupil_radius * scale), (0, 255, 255), 2, cv2.LINE_AA
+        )
+        cv2.circle(crop_bgr, _pt(pup), 4, (0, 0, 255), -1, cv2.LINE_AA)
+
+        # Lateral (blue) and medial (magenta) canthi
+        cv2.circle(crop_bgr, _pt(lat), 6, (255, 80, 0), -1, cv2.LINE_AA)
+        cv2.circle(crop_bgr, _pt(med), 6, (255, 0, 255), -1, cv2.LINE_AA)
+
+        line1 = (
+            f"Score: {meas.score:.2f} / 4.00 (raw {meas.score_raw:.2f})  |  "
+            f"Pupil axial pos: {meas.pupil_rel_pos * 100:.1f}%"
+        )
+        line2 = (
+            f"Eye W: {meas.eye_width_px:.1f} px  |  Iris R: {meas.iris_radius_px:.1f} px  |  "
+            f"Lateral sclera: {meas.lateral_sclera_px:.1f} px "
+            f"({meas.lateral_sclera_ratio * 100:.1f}%)"
+        )
 
     has_pose = result.head_pose is not None
     banner_h = 92 if has_pose else 68
@@ -729,16 +1125,10 @@ def render_debug_overlay(
     canvas[:banner_h, :] = (28, 28, 28)
     canvas[banner_h:, :] = crop_bgr
 
-    line1 = (
-        f"Score: {meas.score:.2f} / 4.00 (raw {meas.score_raw:.2f})  |  "
-        f"Pupil axial pos: {meas.pupil_rel_pos * 100:.1f}%"
-    )
-    line2 = (
-        f"Eye W: {meas.eye_width_px:.1f} px  |  Iris R: {meas.iris_radius_px:.1f} px  |  "
-        f"Lateral sclera: {meas.lateral_sclera_px:.1f} px ({meas.lateral_sclera_ratio * 100:.1f}%)"
-    )
     if label:
-        line1 = f"{label}  |  {line1}"
+        # OpenCV's Hershey font only renders ASCII; normalize spaces like macOS U+202F.
+        safe_label = " ".join(label.split())
+        line1 = f"{safe_label}  |  {line1}"
 
     cv2.putText(
         canvas, line1, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (240, 240, 240), 1, cv2.LINE_AA

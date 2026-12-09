@@ -20,12 +20,18 @@ import cv2
 from eye_duction.detector import (
     DetectionError,
     EyeDetectionResult,
+    MeasurementMode,
     RightEyeDetector,
     calibrate_from_references,
     load_image_rgb,
     render_debug_overlay,
 )
-from eye_duction.geometry import DEFAULT_STRAIGHT_AHEAD_RATIO, Calibration
+from eye_duction.geometry import (
+    DEFAULT_STRAIGHT_AHEAD_RATIO,
+    DEFAULT_STRAIGHT_GAP_OVER_2R,
+    MEAN_CORNEAL_DIAMETER_MM,
+    Calibration,
+)
 from eye_duction.metadata import (
     SUPPORTED_EXTENSIONS,
     CaptureTimestamp,
@@ -66,6 +72,8 @@ class TimeSeriesRecord:
     iris_refined: bool | None
     lateral_canthus_refined: bool | None
     medial_canthus_refined: bool | None
+    mode: MeasurementMode = "axial"
+    conjunctiva_gap_mm: float | None = None
 
 
 CSV_COLUMNS: tuple[str, ...] = (
@@ -90,6 +98,8 @@ CSV_COLUMNS: tuple[str, ...] = (
     "iris_refined",
     "lateral_canthus_refined",
     "medial_canthus_refined",
+    "mode",
+    "conjunctiva_gap_mm",
     "error",
 )
 
@@ -149,8 +159,10 @@ def process_directory(
     *,
     model_path: Path | None = None,
     overlay_dir: Path | None = None,
+    mode: MeasurementMode = "axial",
     straight_ahead_ratio: float = DEFAULT_STRAIGHT_AHEAD_RATIO,
     buried_pupil_ratio: float | None = None,
+    straight_gap_over_2r: float | None = None,
     straight_ref_path: Path | None = None,
     other_eye_ref_path: Path | None = None,
     max_yaw_deg: float | None = None,
@@ -159,6 +171,10 @@ def process_directory(
     """Process all supported images in input_dir sorted chronologically."""
     if max_yaw_deg is not None and (not math.isfinite(max_yaw_deg) or max_yaw_deg <= 0.0):
         raise ValueError("max_yaw_deg must be positive")
+    if straight_gap_over_2r is not None and (
+        not math.isfinite(straight_gap_over_2r) or straight_gap_over_2r <= 0.0
+    ):
+        raise ValueError("straight_gap_over_2r must be positive")
     image_paths = list_image_files(input_dir)
     stamped: list[tuple[Path, CaptureTimestamp]] = [
         (path, extract_capture_timestamp(path)) for path in image_paths
@@ -179,19 +195,31 @@ def process_directory(
                 straight_path=straight_ref_path,
                 other_eye_path=other_eye_ref_path,
                 mirrored=mirrored,
+                mode=mode,
             )
+            if straight_gap_over_2r is not None and calibration.straight_gap_over_2r is None:
+                calibration = Calibration(
+                    straight_ahead_ratio=calibration.straight_ahead_ratio,
+                    buried_pupil_ratio=calibration.buried_pupil_ratio,
+                    straight_sclera_ratio=calibration.straight_sclera_ratio,
+                    straight_gap_over_2r=straight_gap_over_2r,
+                )
         else:
             calibration = Calibration(
                 straight_ahead_ratio=straight_ahead_ratio,
                 buried_pupil_ratio=buried_pupil_ratio,
+                straight_gap_over_2r=straight_gap_over_2r,
             )
 
         for path, cap_ts in stamped:
             try:
                 rgb = load_image_rgb(path, mirrored=mirrored)
-                result: EyeDetectionResult = detector.detect_rgb(rgb, calibration=calibration)
+                result: EyeDetectionResult = detector.detect_rgb(
+                    rgb, calibration=calibration, mode=mode
+                )
                 meas = result.measurement
                 pose = result.head_pose
+                sw_m = result.sideways.measurement if result.sideways is not None else None
 
                 status = "ok"
                 err_msg = ""
@@ -219,15 +247,25 @@ def process_directory(
                         filename=path.name,
                         status=status,
                         error=err_msg,
-                        score=meas.score,
-                        score_raw=meas.score_raw,
-                        pupil_rel_pos=meas.pupil_rel_pos,
-                        conjunctiva_score=meas.conjunctiva_score,
-                        lateral_sclera_px=meas.lateral_sclera_px,
-                        lateral_sclera_ratio=meas.lateral_sclera_ratio,
-                        lateral_sclera_area_ratio=result.lateral_sclera_area_ratio,
+                        score=sw_m.score if sw_m is not None else meas.score,
+                        score_raw=sw_m.score_raw if sw_m is not None else meas.score_raw,
+                        pupil_rel_pos=None if sw_m is not None else meas.pupil_rel_pos,
+                        conjunctiva_score=(
+                            sw_m.score if sw_m is not None else meas.conjunctiva_score
+                        ),
+                        lateral_sclera_px=(
+                            sw_m.gap_px if sw_m is not None else meas.lateral_sclera_px
+                        ),
+                        lateral_sclera_ratio=(
+                            sw_m.gap_over_2r if sw_m is not None else meas.lateral_sclera_ratio
+                        ),
+                        lateral_sclera_area_ratio=(
+                            None if sw_m is not None else result.lateral_sclera_area_ratio
+                        ),
                         eye_width_px=meas.eye_width_px,
-                        iris_radius_px=meas.iris_radius_px,
+                        iris_radius_px=(
+                            sw_m.iris_radius_px if sw_m is not None else meas.iris_radius_px
+                        ),
                         head_yaw_deg=pose.yaw_deg if pose is not None else None,
                         head_pitch_deg=pose.pitch_deg if pose is not None else None,
                         head_roll_deg=pose.roll_deg if pose is not None else None,
@@ -236,6 +274,8 @@ def process_directory(
                         iris_refined=result.iris_refined,
                         lateral_canthus_refined=result.lateral_canthus_refined,
                         medial_canthus_refined=result.medial_canthus_refined,
+                        mode=mode,
+                        conjunctiva_gap_mm=sw_m.est_mm if sw_m is not None else None,
                     )
                 )
             except (DetectionError, ValueError, OSError) as exc:
@@ -263,6 +303,8 @@ def process_directory(
                         iris_refined=None,
                         lateral_canthus_refined=None,
                         medial_canthus_refined=None,
+                        mode=mode,
+                        conjunctiva_gap_mm=None,
                     )
                 )
     return records, calibration
@@ -298,6 +340,8 @@ def write_csv(records: Sequence[TimeSeriesRecord], output_path: Path) -> None:
                     _fmt_bool(rec.iris_refined),
                     _fmt_bool(rec.lateral_canthus_refined),
                     _fmt_bool(rec.medial_canthus_refined),
+                    rec.mode,
+                    _fmt_float(rec.conjunctiva_gap_mm, 2),
                     rec.error,
                 ]
             )
@@ -369,26 +413,48 @@ def _print_summary(
     calibration: Calibration,
     straight_ref: Path | None,
     other_ref: Path | None,
+    *,
+    mode: MeasurementMode = "axial",
 ) -> None:
-    if straight_ref is not None or other_ref is not None:
-        parts = []
-        if calibration.buried_pupil_ratio is not None:
-            parts.append(f"0.0 anchor={calibration.buried_pupil_ratio * 100:.1f}%")
-        parts.append(f"4.0 anchor={calibration.straight_ahead_ratio * 100:.1f}%")
-        sources = [p.name for p in (other_ref, straight_ref) if p is not None]
-        print(f"Calibration ({', '.join(sources)}): {', '.join(parts)}\n")
+    if mode == "sideways":
+        baseline_2r = (
+            calibration.straight_gap_over_2r
+            if calibration.straight_gap_over_2r is not None
+            else DEFAULT_STRAIGHT_GAP_OVER_2R
+        )
+        baseline_mm = MEAN_CORNEAL_DIAMETER_MM * baseline_2r
+        src_note = (
+            f" ({straight_ref.name})"
+            if straight_ref is not None and calibration.straight_gap_over_2r is not None
+            else " (default)"
+        )
+        print(
+            f"Mode: sideways | Calibration{src_note}: "
+            f"0.0 anchor=0.0 mm, 4.0 anchor={baseline_2r:.3f} x 2r (~{baseline_mm:.1f} mm)\n"
+        )
+        header = (
+            f"{'Timestamp':<26} {'File':<16} {'Score':>6} {'Raw':>6} "
+            f"{'Gap(mm)':>8} {'Yaw':>7} {'Gap(px)':>8} {'Status':<12}"
+        )
+    else:
+        if straight_ref is not None or other_ref is not None:
+            parts = []
+            if calibration.buried_pupil_ratio is not None:
+                parts.append(f"0.0 anchor={calibration.buried_pupil_ratio * 100:.1f}%")
+            parts.append(f"4.0 anchor={calibration.straight_ahead_ratio * 100:.1f}%")
+            sources = [p.name for p in (other_ref, straight_ref) if p is not None]
+            print(f"Calibration ({', '.join(sources)}): {', '.join(parts)}\n")
 
-    header = (
-        f"{'Timestamp':<26} {'File':<16} {'Score':>6} {'Raw':>6} "
-        f"{'Pupil%':>7} {'Yaw':>7} {'Gap(px)':>8} {'Status':<12}"
-    )
+        header = (
+            f"{'Timestamp':<26} {'File':<16} {'Score':>6} {'Raw':>6} "
+            f"{'Pupil%':>7} {'Yaw':>7} {'Gap(px)':>8} {'Status':<12}"
+        )
     print(header)
     print("-" * len(header))
     for rec in records:
         ts_str = rec.timestamp.isoformat(timespec="seconds")
         score_s = f"{rec.score:.2f}" if rec.score is not None else "-"
         raw_s = f"{rec.score_raw:.2f}" if rec.score_raw is not None else "-"
-        pos_s = f"{rec.pupil_rel_pos * 100:.1f}%" if rec.pupil_rel_pos is not None else "-"
         yaw_s = f"{rec.head_yaw_deg:+.1f}d" if rec.head_yaw_deg is not None else "-"
         gap_s = f"{rec.lateral_sclera_px:.1f}" if rec.lateral_sclera_px is not None else "-"
         if rec.status == "ok":
@@ -397,10 +463,18 @@ def _print_summary(
             status_s = "excluded_yaw"
         else:
             status_s = f"ERR: {rec.error}"
-        print(
-            f"{ts_str:<26} {rec.filename:<16} {score_s:>6} {raw_s:>6} "
-            f"{pos_s:>7} {yaw_s:>7} {gap_s:>8} {status_s}"
-        )
+        if mode == "sideways":
+            mm_s = f"{rec.conjunctiva_gap_mm:.1f}mm" if rec.conjunctiva_gap_mm is not None else "-"
+            print(
+                f"{ts_str:<26} {rec.filename:<16} {score_s:>6} {raw_s:>6} "
+                f"{mm_s:>8} {yaw_s:>7} {gap_s:>8} {status_s}"
+            )
+        else:
+            pos_s = f"{rec.pupil_rel_pos * 100:.1f}%" if rec.pupil_rel_pos is not None else "-"
+            print(
+                f"{ts_str:<26} {rec.filename:<16} {score_s:>6} {raw_s:>6} "
+                f"{pos_s:>7} {yaw_s:>7} {gap_s:>8} {status_s}"
+            )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -418,6 +492,16 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=Path("images"),
         help="Directory containing selfie images (default: images)",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("axial", "sideways"),
+        default="axial",
+        help=(
+            "Measurement mode: 'axial' tracks frontal pupil position along the canthus axis "
+            "(default); 'sideways' measures visible lateral conjunctiva normalized by iris "
+            "diameter for oblique head-turned look-at-camera photos"
+        ),
     )
     parser.add_argument(
         "-o",
@@ -516,6 +600,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Fallback normalized pupil axial position (0..1) at score 0 when uncalibrated",
     )
     parser.add_argument(
+        "--straight-gap-ratio",
+        type=_positive_float,
+        default=None,
+        help=(
+            "Fallback straight-ahead lateral conjunctiva gap/(2r) ratio in sideways mode when "
+            f"uncalibrated (default: {DEFAULT_STRAIGHT_GAP_OVER_2R})"
+        ),
+    )
+    parser.add_argument(
         "--mirrored",
         action="store_true",
         help="Set if selfie images are horizontally mirrored",
@@ -541,13 +634,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         other_eye_path=args.calibrate_other_eye,
         no_calibrate=args.no_calibrate,
     )
+    mode: MeasurementMode = args.mode
     try:
         records, calibration = process_directory(
             args.input_dir,
             model_path=args.model,
             overlay_dir=overlay_dir,
+            mode=mode,
             straight_ahead_ratio=args.straight_ahead_pos,
             buried_pupil_ratio=args.buried_pos,
+            straight_gap_over_2r=args.straight_gap_ratio,
             straight_ref_path=straight_ref,
             other_eye_ref_path=other_ref,
             max_yaw_deg=args.max_yaw,
@@ -562,7 +658,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
 
     write_csv(records, args.output)
-    _print_summary(records, calibration, straight_ref, other_ref)
+    _print_summary(records, calibration, straight_ref, other_ref, mode=mode)
 
     trend: LinearTrend | None = None
     if not args.no_trend:

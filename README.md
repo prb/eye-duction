@@ -53,9 +53,14 @@ uv run eye-duction tests/fixtures --reference-dir tests/fixtures --plot output/t
 
 This writes:
 
-- `output/measurements.csv` — chronological time series (`timestamp`, `score`, `score_raw`, `pupil_rel_pos`, `conjunctiva_score`, `lateral_sclera_px`, `eye_width_px`, `iris_radius_px`, `head_yaw_deg`, `head_pitch_deg`, `head_roll_deg`, `full_face`, refinement flags)
-- `output/overlays/<name>_overlay.png` — zoomed eye crops with a calibrated **`0`–`4` ruler** along the eye axis, a red drop-line from the pupil center, and detected head yaw for quick visual verification
+- `output/measurements.csv` — chronological time series (`timestamp`, `score`, `score_raw`, `pupil_rel_pos`, `conjunctiva_score`, `lateral_sclera_px`, `eye_width_px`, `iris_radius_px`, `head_yaw_deg`, `head_pitch_deg`, `head_roll_deg`, `full_face`, `mode`, `conjunctiva_gap_mm`, refinement flags)
+- `output/overlays/<name>_overlay.png` — zoomed eye crops with a calibrated **`0`–`4` ruler** along the eye axis (in `axial` mode) or the measured orange equator-ray conjunctiva wedge and estimated mm readout (in `sideways` mode), plus detected head pose for quick visual verification
 - `output/timeline.png` — optional calendar-axis time-series chart when `--plot` is provided, including an OLS linear trend line, nested 68%/95% confidence cones for the trend line over a short right-hand forecast margin (`--forecast-days`, default `5`), $R^2$, and projected `0.0` date with confidence interval (optional `--trend-window DAYS` or `--no-trend`)
+
+### Measurement Modes
+
+- **`--mode axial` (default):** Frontal full-face mode that projects the pupil center onto the lateral-to-medial canthus axis $\overrightarrow{LM}$ (`0.0` = `OTHER_EYE`, `4.0` = `STRAIGHT`). Use `--max-yaw` to exclude shots where your head turned off-axis.
+- **`--mode sideways`:** Oblique "look-at-camera" mode (analogous to the clinical Kestenbaum limbus test) for photos where you turn your head ~35–45° away while keeping the tested eye aimed toward the camera lens. It fits an oblique-tolerant iris circle (up to `0.30 * W`), white-balances the eye ROI against the always-visible medial sclera, and measures visible lateral conjunctiva along 9 equator rays using Two-Valley topology (limbus trough → cool sclera hill → lateral canthus trough). Dividing by the face-on iris diameter `2r` cancels distance and oblique eye-width foreshortening, giving an estimated millimeter readout (`11.7 * gap / (2r)`) and a `0.0`–`4.0` score anchored at `0 mm` (`0.0`) and your `STRAIGHT.*` reference (`4.0`).
 
 ### Calibration
 
@@ -79,8 +84,11 @@ uv run eye-duction images \
   --buried-pos 0.110 \
   --straight-ahead-pos 0.407
 
-# Exclude photos with head turn exceeding 5 degrees from the trend and chart
+# Exclude photos with head turn exceeding 5 degrees from the trend and chart (axial mode)
 uv run eye-duction images --max-yaw 5 --plot output/timeline.png
+
+# Sideways-gaze mode for head-turned look-at-camera photos (calibrates 4.0 from STRAIGHT.*)
+uv run eye-duction images --mode sideways --plot output/timeline.png
 
 # If your camera saves horizontally mirrored selfies
 uv run eye-duction images --mirrored
@@ -90,8 +98,8 @@ Run `uv run eye-duction --help` for all options.
 
 ### Photo Capture Tips
 
-- **Keep your full face in frame** (both eyes visible, like `tests/fixtures/STRAIGHT.png` and `OTHER_EYE.png`). Full-face framing gives both more accurate canthus detection and more reliable head-pose estimates compared to tight single-eye close-ups.
-- **Face the camera straight on** rather than turning your head toward the direction of gaze; use `head_yaw_deg` in the CSV (or `--max-yaw`) to spot or filter off-axis shots. In unmirrored photos, positive `head_yaw_deg` indicates the head is turned toward the subject's left (nose pointing right in the image) and negative indicates a turn toward the subject's right; `--mirrored` flips the sign, while `--max-yaw` filters on `abs(head_yaw_deg)` and keeps photos without an estimated pose as `ok`.
+- **For frontal (`--mode axial`) photos:** Keep your full face in frame (both eyes visible, like `tests/fixtures/STRAIGHT.png` and `OTHER_EYE.png`) and face the camera straight on rather than turning your head toward the direction of gaze. Full-face framing gives both more accurate canthus detection and more reliable head-pose estimates compared to tight single-eye close-ups. Use `head_yaw_deg` in the CSV (or `--max-yaw`) to spot or filter off-axis shots. In unmirrored photos, positive `head_yaw_deg` indicates the head is turned toward the subject's left (nose pointing right in the image) and negative indicates a turn toward the subject's right; `--mirrored` flips the sign, while `--max-yaw` filters on `abs(head_yaw_deg)` and keeps photos without an estimated pose as `ok`.
+- **For oblique (`--mode sideways`) photos:** Turn your head ~35–45° toward your left (past your current maximal abduction) and look at the camera lens — or turn ~30–35° and look as far to your right as you comfortably can — keeping the tested eye close and sharp in frame (~120+ px eye width). Keep the same turn/gaze protocol across days for consistent tracking.
 
 ## Development
 
