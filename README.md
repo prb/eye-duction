@@ -90,8 +90,8 @@ Run `uv run eye-duction --help` for all options.
 
 ### Photo Capture Tips
 
-- **Keep your full face in frame** (both eyes visible, like `tests/fixtures/STRAIGHT.png` and `OTHER_EYE.png`). Full-face framing gives both more accurate canthus detection and `< 1°` head-yaw precision compared to tight single-eye close-ups.
-- **Face the camera straight on** rather than turning your head toward the direction of gaze; use `head_yaw_deg` in the CSV (or `--max-yaw`) to spot or filter off-axis shots.
+- **Keep your full face in frame** (both eyes visible, like `tests/fixtures/STRAIGHT.png` and `OTHER_EYE.png`). Full-face framing gives both more accurate canthus detection and more reliable head-pose estimates compared to tight single-eye close-ups.
+- **Face the camera straight on** rather than turning your head toward the direction of gaze; use `head_yaw_deg` in the CSV (or `--max-yaw`) to spot or filter off-axis shots. In unmirrored photos, positive `head_yaw_deg` indicates the head is turned toward the subject's left (nose pointing right in the image) and negative indicates a turn toward the subject's right; `--mirrored` flips the sign, while `--max-yaw` filters on `abs(head_yaw_deg)` and keeps photos without an estimated pose as `ok`.
 
 ## Development
 

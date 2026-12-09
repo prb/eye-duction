@@ -469,7 +469,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Optional max allowed absolute head yaw in degrees; photos exceeding this are "
-            "marked excluded_yaw in CSV and omitted from the trend and timeline chart"
+            "marked excluded_yaw in CSV and omitted from the trend and timeline chart "
+            "(photos whose head pose cannot be estimated are kept as ok)"
         ),
     )
     parser.add_argument(

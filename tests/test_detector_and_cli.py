@@ -4,12 +4,20 @@ from __future__ import annotations
 
 import csv
 import shutil
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from eye_duction.cli import build_parser, main
-from eye_duction.detector import RightEyeDetector, calibrate_from_references
+from eye_duction.detector import (
+    RightEyeDetector,
+    calibrate_from_references,
+    load_image_rgb,
+    render_debug_overlay,
+)
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 SAMPLE_IMAGE = FIXTURES_DIR / "IMG_5100.png"
@@ -143,3 +151,45 @@ def test_cli_rejects_invalid_max_yaw(bad_yaw: str) -> None:
     with pytest.raises(SystemExit) as exc_info:
         parser.parse_args(["--max-yaw", bad_yaw])
     assert exc_info.value.code == 2
+
+
+def test_degenerate_pose_matrix_keeps_valid_measurement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A degenerate or non-finite MediaPipe pose matrix leaves head_pose=None without failing."""
+    rgb = load_image_rgb(STRAIGHT_REF)
+    with RightEyeDetector(allow_download=False) as detector:
+        real_landmarker = detector._landmarker
+
+        class _BadMatrixLandmarker:
+            def detect(self, mp_image: object) -> object:
+                res = real_landmarker.detect(mp_image)
+                return SimpleNamespace(
+                    face_landmarks=res.face_landmarks,
+                    facial_transformation_matrixes=[np.zeros((4, 4), dtype=np.float64)],
+                )
+
+            def close(self) -> None:
+                real_landmarker.close()
+
+        monkeypatch.setattr(detector, "_landmarker", _BadMatrixLandmarker())
+        result = detector.detect_rgb(rgb)
+
+    assert result.head_pose is None
+    assert result.pupil_refined is True
+    assert result.measurement.eye_width_px > 50.0
+
+
+def test_overlay_adds_third_banner_line_when_head_pose_present() -> None:
+    """Overlay keeps the 2-line banner when pose is None and adds a 3rd line when present."""
+    rgb = load_image_rgb(STRAIGHT_REF)
+    with RightEyeDetector(allow_download=False) as detector:
+        result_with_pose = detector.detect_rgb(rgb)
+
+    assert result_with_pose.head_pose is not None
+    result_no_pose = replace(result_with_pose, head_pose=None)
+
+    ov_with = render_debug_overlay(rgb, result_with_pose, max_yaw_deg=5.0)
+    ov_without = render_debug_overlay(rgb, result_no_pose, max_yaw_deg=5.0)
+    assert ov_with.shape[1] == ov_without.shape[1]
+    assert ov_with.shape[0] - ov_without.shape[0] == 24

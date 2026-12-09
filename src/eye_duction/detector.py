@@ -472,7 +472,10 @@ class RightEyeDetector:
             head_pose: HeadPose | None = None
             if result.facial_transformation_matrixes:
                 mat = np.asarray(result.facial_transformation_matrixes[0], dtype=np.float64)
-                head_pose = extract_head_pose_euler(mat.tolist())
+                try:
+                    head_pose = extract_head_pose_euler(mat.tolist())
+                except ValueError:
+                    head_pose = None
 
             return lat, med, iris_c, float(np.mean(radii)), full_face, head_pose
 
@@ -718,37 +721,41 @@ def render_debug_overlay(
     cv2.circle(crop_bgr, _pt(lat), 6, (255, 80, 0), -1, cv2.LINE_AA)
     cv2.circle(crop_bgr, _pt(med), 6, (255, 0, 255), -1, cv2.LINE_AA)
 
-    banner_h = 68
+    has_pose = result.head_pose is not None
+    banner_h = 92 if has_pose else 68
     canvas: NDArray[np.uint8] = np.zeros(
         (crop_bgr.shape[0] + banner_h, crop_bgr.shape[1], 3), dtype=np.uint8
     )
     canvas[:banner_h, :] = (28, 28, 28)
     canvas[banner_h:, :] = crop_bgr
 
-    yaw_part = ""
-    yaw_excluded = False
-    if result.head_pose is not None:
-        yaw_deg = result.head_pose.yaw_deg
-        yaw_excluded = max_yaw_deg is not None and abs(yaw_deg) > max_yaw_deg
-        flag = f" [EXCLUDED >{max_yaw_deg:.1f}]" if yaw_excluded and max_yaw_deg is not None else ""
-        yaw_part = f"  |  Yaw: {yaw_deg:+.1f} deg{flag}"
-
     line1 = (
         f"Score: {meas.score:.2f} / 4.00 (raw {meas.score_raw:.2f})  |  "
         f"Pupil axial pos: {meas.pupil_rel_pos * 100:.1f}%"
     )
     line2 = (
-        f"Eye W: {meas.eye_width_px:.1f} px  |  "
-        f"Lateral sclera: {meas.lateral_sclera_px:.1f} px{yaw_part}"
+        f"Eye W: {meas.eye_width_px:.1f} px  |  Iris R: {meas.iris_radius_px:.1f} px  |  "
+        f"Lateral sclera: {meas.lateral_sclera_px:.1f} px ({meas.lateral_sclera_ratio * 100:.1f}%)"
     )
     if label:
         line1 = f"{label}  |  {line1}"
 
-    line2_color = (70, 185, 255) if yaw_excluded else (180, 220, 255)
     cv2.putText(
         canvas, line1, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (240, 240, 240), 1, cv2.LINE_AA
     )
     cv2.putText(
-        canvas, line2, (10, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.44, line2_color, 1, cv2.LINE_AA
+        canvas, line2, (10, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (180, 220, 255), 1, cv2.LINE_AA
     )
+    if result.head_pose is not None:
+        pose = result.head_pose
+        yaw_excluded = max_yaw_deg is not None and abs(pose.yaw_deg) > max_yaw_deg
+        flag = f" [EXCLUDED >{max_yaw_deg:.1f}]" if yaw_excluded and max_yaw_deg is not None else ""
+        line3 = (
+            f"Yaw: {pose.yaw_deg:+.1f} deg  |  Pitch: {pose.pitch_deg:+.1f} deg  |  "
+            f"Roll: {pose.roll_deg:+.1f} deg{flag}"
+        )
+        line3_color = (70, 185, 255) if yaw_excluded else (180, 220, 255)
+        cv2.putText(
+            canvas, line3, (10, 76), cv2.FONT_HERSHEY_SIMPLEX, 0.44, line3_color, 1, cv2.LINE_AA
+        )
     return canvas

@@ -21,11 +21,20 @@ class Point2D:
 
 @dataclass(frozen=True)
 class HeadPose:
-    """3D head orientation in degrees extracted from a facial transformation matrix."""
+    """3D head orientation in degrees extracted from a facial transformation matrix.
 
-    yaw_deg: float  # left-right head turn (0 = facing camera straight on)
-    pitch_deg: float  # up-down head tilt
-    roll_deg: float  # clockwise/counter-clockwise head tilt
+    Sign convention in an unmirrored camera image (MediaPipe Y-up canonical face):
+    - yaw_deg: 0 when facing the camera straight on; positive when the subject turns their head
+      to their left (nose pointing right in the image), negative when turned to their right.
+      Horizontal mirroring (``--mirrored``) flips the sign of yaw_deg; ``--max-yaw`` filters on
+      ``abs(yaw_deg)``.
+    - pitch_deg: up-down head tilt.
+    - roll_deg: clockwise/counter-clockwise head tilt.
+    """
+
+    yaw_deg: float
+    pitch_deg: float
+    roll_deg: float
 
 
 def extract_head_pose_euler(matrix: Sequence[Sequence[float]]) -> HeadPose:
