@@ -1,4 +1,4 @@
-"""Extract capture timestamps from image EXIF, XMP, or filesystem metadata."""
+"""Extract capture timestamps from image EXIF, XMP, Photo Booth file names, or file mtime."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from pillow_heif import register_heif_opener
 
 register_heif_opener()
 
-TimestampSource = Literal["exif", "xmp", "mtime"]
+TimestampSource = Literal["exif", "xmp", "filename", "mtime"]
 
 SUPPORTED_EXTENSIONS: frozenset[str] = frozenset(
     {".png", ".jpg", ".jpeg", ".heic", ".heif", ".webp", ".tif", ".tiff"}
@@ -39,6 +39,13 @@ _XMP_DATE_PATTERNS: tuple[re.Pattern[str], ...] = (
 _XMP_OFFSET_PATTERN = re.compile(r"<exif:OffsetTimeOriginal>([^<]+)</exif:OffsetTimeOriginal>")
 _XMP_SUBSEC_PATTERN = re.compile(r"<exif:SubsecTimeOriginal>([^<]+)</exif:SubsecTimeOriginal>")
 
+# macOS Photo Booth: "Photo on 12-8-26 at 2.15 PM #2". Current macOS puts U+202F (narrow
+# no-break space) before AM/PM; `\s` matches it as well as a regular space.
+_PHOTO_BOOTH_PATTERN = re.compile(
+    r"(?:Photo|Movie)\s+on\s+(\d{1,2})-(\d{1,2})-(\d{2})\s+at\s+(\d{1,2})\.(\d{2})\s*([AP]M)"
+    r"(?:\s+#(\d+))?"
+)
+
 
 @dataclass(frozen=True)
 class CaptureTimestamp:
@@ -46,6 +53,8 @@ class CaptureTimestamp:
 
     timestamp: datetime
     source: TimestampSource
+    # Order among shots sharing a timestamp: Photo Booth's " #N" suffix (unnumbered = 1).
+    sequence: int = 1
 
 
 def parse_offset_string(offset_str: str) -> timezone | None:
@@ -185,8 +194,35 @@ def _extract_xmp_timestamp(path: Path, image: Image.Image) -> datetime | None:
     return None
 
 
+def parse_photo_booth_filename(stem: str) -> tuple[datetime, int] | None:
+    """Parse a macOS Photo Booth file stem into (naive local datetime, shot sequence).
+
+    Photo Booth names photos like ``Photo on 12-8-26 at 2.15 PM`` (month-day-two-digit-year,
+    12-hour clock, minute precision) and appends `` #N`` to further shots in the same minute.
+    Returns None when the stem does not match or names a date or time that does not exist.
+    """
+    match = _PHOTO_BOOTH_PATTERN.fullmatch(stem.strip())
+    if match is None:
+        return None
+    month, day, year2, hour12, minute = (int(match.group(i)) for i in range(1, 6))
+    meridiem = match.group(6)
+    sequence = int(match.group(7)) if match.group(7) else 1
+    if not 1 <= hour12 <= 12 or sequence < 1:
+        return None
+    hour = hour12 % 12 + (12 if meridiem == "PM" else 0)
+    try:
+        dt = datetime(2000 + year2, month, day, hour, minute)
+    except ValueError:
+        return None
+    return dt, sequence
+
+
 def extract_capture_timestamp(path: Path) -> CaptureTimestamp:
-    """Extract capture timestamp from EXIF, XMP, or filesystem mtime fallback."""
+    """Extract capture timestamp from EXIF, XMP, a Photo Booth file name, or file mtime.
+
+    Photo Booth names carry no timezone, so they are read as local time in the system
+    timezone, the same as the mtime fallback.
+    """
     with Image.open(path) as img:
         exif_dt = _extract_exif_timestamp(img)
         if exif_dt is not None:
@@ -195,6 +231,13 @@ def extract_capture_timestamp(path: Path) -> CaptureTimestamp:
         xmp_dt = _extract_xmp_timestamp(path, img)
         if xmp_dt is not None:
             return CaptureTimestamp(timestamp=xmp_dt, source="xmp")
+
+    booth = parse_photo_booth_filename(path.stem)
+    if booth is not None:
+        booth_dt, sequence = booth
+        return CaptureTimestamp(
+            timestamp=booth_dt.astimezone(), source="filename", sequence=sequence
+        )
 
     mtime = path.stat().st_mtime
     local_dt = datetime.fromtimestamp(mtime).astimezone()
