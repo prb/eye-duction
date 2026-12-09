@@ -116,9 +116,9 @@ def _fmt_bool(value: bool | None) -> str:
     return "true" if value else "false"
 
 
-def _sort_key(item: tuple[Path, CaptureTimestamp]) -> tuple[float, str]:
+def _sort_key(item: tuple[Path, CaptureTimestamp]) -> tuple[float, int, str]:
     path, ts = item
-    return (ts.timestamp.timestamp(), path.name)
+    return (ts.timestamp.timestamp(), ts.sequence, path.name)
 
 
 def _find_named_reference(reference_dir: Path, stem_upper: str) -> Path | None:

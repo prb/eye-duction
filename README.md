@@ -16,7 +16,7 @@ Track right-eye horizontal abduction (duction) over time from daily selfie photo
 
 Each photo is processed through a hybrid computer-vision pipeline:
 
-1. **Capture timestamp extraction:** Reads `DateTimeOriginal` (including timezone offset and sub-second precision) from embedded EXIF or XMP metadata across PNG, JPEG, and HEIC photos, falling back to file modification time when metadata is absent.
+1. **Capture timestamp extraction:** Reads `DateTimeOriginal` (including timezone offset and sub-second precision) from embedded EXIF or XMP metadata across PNG, JPEG, and HEIC photos. When metadata is absent, it reads the date and time from macOS Photo Booth file names (`Photo on 12-8-26 at 2.15 PM #2.jpg`, local time, minute precision, `#N` keeping same-minute shots in order) and otherwise falls back to file modification time, which copying can reset. The CSV's `timestamp_source` column records which source was used (`exif`, `xmp`, `filename`, or `mtime`).
 2. **Coarse eye localization:** Uses MediaPipe `FaceLandmarker` (with automatic border-padding fallbacks for tightly cropped close-up selfies) to locate the anatomical right eye.
 3. **Specular highlight inpainting:** Removes corneal light reflections (e.g. overhead bathroom vanity lights) so catchlights do not distort pupil or iris detection.
 4. **Pixel-level refinement:**
