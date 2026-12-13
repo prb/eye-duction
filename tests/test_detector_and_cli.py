@@ -337,6 +337,7 @@ def test_sideways_excludes_reference_files_and_skips_under_turned(
     )
     assert exit_code == 0
     captured = capsys.readouterr().out
+    assert "Excluded 2 calibration reference(s)" in captured
     assert "Counts: 0 measured, 1 skipped, 0 error(s)" in captured
 
     with out_csv.open(encoding="utf-8") as f:
@@ -789,3 +790,39 @@ def test_cli_left_eye_and_mirrored_flag(
     assert float(mir_rows[0]["head_yaw_deg"]) == pytest.approx(
         -float(left_rows[0]["head_yaw_deg"]), abs=0.2
     )
+
+
+def test_reference_exclusion_handles_vanished_file_without_aborting_batch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unreadable or vanished files during reference exclusion become error rows, not crashes."""
+    import eye_duction.cli as cli_mod
+
+    input_dir = tmp_path / "images"
+    input_dir.mkdir()
+    valid_path = input_dir / SAMPLE_IMAGE.name
+    shutil.copy2(SAMPLE_IMAGE, valid_path)
+    copied_ref = input_dir / "dup_straight.png"
+    shutil.copy2(STRAIGHT_REF, copied_ref)
+    vanished = input_dir / "disappeared.png"  # never created -> OSError on stat/open
+
+    monkeypatch.setattr(
+        cli_mod,
+        "list_image_files",
+        lambda _d: [copied_ref, vanished, valid_path],
+    )
+
+    excluded: list[Path] = []
+    records, _ = process_directory(
+        input_dir,
+        mode="axial",
+        straight_ref_path=STRAIGHT_REF,
+        other_eye_ref_path=OTHER_EYE_REF,
+        excluded_refs=excluded,
+    )
+    assert [p.name for p in excluded] == ["dup_straight.png"]
+    by_name = {r.filename: r for r in records}
+    assert set(by_name) == {SAMPLE_IMAGE.name, "disappeared.png"}
+    assert by_name[SAMPLE_IMAGE.name].status == "ok"
+    assert by_name["disappeared.png"].status == "error"

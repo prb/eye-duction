@@ -45,7 +45,7 @@ Place daily selfie images in `images/` (gitignored) and run:
 uv run eye-duction images --plot output/timeline.png
 ```
 
-To try the pipeline immediately on the bundled sanitized example images in `tests/fixtures/`:
+To try the pipeline immediately on the bundled sanitized example images in `tests/fixtures/` (calibrating from `STRAIGHT.png` and `OTHER_EYE.png`, excluding those calibration references from the series, and measuring `IMG_5100.png` with a single-point timeline and verification overlay):
 
 ```bash
 uv run eye-duction tests/fixtures --reference-dir tests/fixtures --plot output/timeline.png
@@ -60,7 +60,17 @@ This writes:
 ### Measurement Modes
 
 - **`--mode axial` (default):** Frontal full-face mode that projects the pupil center onto the lateral-to-medial canthus axis $\overrightarrow{LM}$ (`0.0` = `OTHER_EYE`, `4.0` = `STRAIGHT`). Use `--max-yaw` to exclude shots where your head turned off-axis.
-- **`--mode sideways`:** Oblique "look-at-camera" mode (analogous to the clinical Kestenbaum limbus test) for photos where you turn your head ~30–45° away from the measured eye while keeping it aimed toward a fixed front target. It gates shots on head pose (`--min-yaw`, default `25°`; `--max-pitch`, default `15°`; pass `0` to disable either) so wrong-way, straight-on, and overly pitched photos stay in `measurements.csv` as `status=skipped` with an explicit reason instead of polluting the series. Calibration reference files (`STRAIGHT.*`, `OTHER_EYE.*` matched by resolved path or content hash) are automatically excluded from the time series. Accepted shots fit an oblique-tolerant iris circle (up to `0.30 * W`), white-balance the eye ROI against the medial sclera, and measure visible lateral conjunctiva along 9 equator rays using Two-Valley topology. Dividing by the face-on iris diameter `2r` cancels distance and oblique eye-width foreshortening, giving an estimated millimeter readout (`11.7 * gap / (2r)`) and a `0.0`–`4.0` score anchored at `0 mm` (`0.0`) and your `STRAIGHT.*` reference (`4.0`). By default, sideways timeline charts also include a shared-axis head-pose panel beneath the score panel (`--no-pose-panel` to disable) showing yaw, pitch, the accepted yaw band, and skipped photos as hollow markers.
+- **`--mode sideways`:** Oblique "look-at-camera" mode (analogous to the clinical Kestenbaum limbus test) for photos where you turn your head ~30–45° away from the measured eye while keeping it aimed toward a fixed front target. It gates shots on head pose (`--min-yaw`, default `25°`; `--max-pitch`, default `15°`; pass `0` to disable either) so wrong-way, straight-on, and overly pitched photos stay in `measurements.csv` as `status=skipped` with an explicit reason instead of polluting the series. Accepted shots fit an oblique-tolerant iris circle (up to `0.30 * W`), white-balance the eye ROI against the medial sclera, and measure visible lateral conjunctiva along 9 equator rays using Two-Valley topology. Dividing by the face-on iris diameter `2r` cancels distance and oblique eye-width foreshortening, giving an estimated millimeter readout (`11.7 * gap / (2r)`) and a `0.0`–`4.0` score anchored at `0 mm` (`0.0`) and your `STRAIGHT.*` reference (`4.0`). By default, sideways timeline charts also include a shared-axis head-pose panel beneath the score panel (`--no-pose-panel` to disable) showing yaw, pitch, the accepted yaw band, and skipped photos as hollow markers.
+
+### Trend & Recovery Models
+
+Pass `--trend-model` to choose how the timeline curve and recovery projection are fitted:
+
+- **`--trend-model linear` (default):** Global OLS linear trend with nested 68%/95% Student-$t$ confidence cones and exact Fieller projected `0.0` crossing interval.
+- **`--trend-model auto`:** Hybrid **Matérn-3/2 Gaussian Process smoother + BIC-gated exponential recovery**. Pre-recovery, the GP renders a calm, conservative smooth curve and nested 68%/95% uncertainty bands (incorporating pooled within-day shot variance when multiple photos exist per day) without assuming a turnaround. Once a sustained multi-day downslope clears BIC ($\Delta\text{BIC} \ge 4.0$) and distinct post-peak calendar-day ($\ge 3$ days) gates, an exponential recovery tail ($c + (y_p - c)e^{-k(t - t_p)_+}$, allowing a non-negative floor $c$ when recovery levels off above `0.0`) activates with half-life $t_{1/2}$, rolling-origin slip-rate stability checks, and projected clearance date (`--clearance-threshold`, default `0.2`, bootstrap 95% CI when stable), and serves as the GP's prior mean so forecast bands glide smoothly along the recovery curve.
+- **`--trend-model gp`:** Pure Matérn-3/2 GP smoother and local daily rate without parametric recovery extrapolation.
+- **`--trend-model exp-decay`:** BIC-gated segmented exponential decay with bootstrap confidence bands and projected clearance (`--clearance-threshold`, default `0.2`).
+- **`--trend-model hinge-linear`:** BIC-gated segmented linear recovery with bootstrap confidence bands and exact `0.0` crossing projection.
 
 ### Calibration
 
@@ -71,7 +81,7 @@ Because the medial lacrimal caruncle adds width on the nose side of the eye, a s
 
 When `--mirrored` is passed for cameras that save horizontally mirrored selfies, the image is un-mirrored first so `--eye right` and `--eye left` always refer to the subject's true anatomical eye.
 
-When `reference/` contains `STRAIGHT.*` and/or `OTHER_EYE.*`, calibration runs automatically. You can also control it explicitly:
+When `reference/` contains `STRAIGHT.*` and/or `OTHER_EYE.*`, calibration runs automatically in both `axial` and `sideways` modes. Any input file that matches a resolved calibration reference (by resolved path or SHA-256 content hash) is automatically excluded from the time series and reported on stdout. You can also control calibration explicitly:
 
 ```bash
 # Use explicit reference images
@@ -91,6 +101,9 @@ uv run eye-duction images --max-yaw 5 --plot output/timeline.png
 
 # Sideways-gaze mode for head-turned look-at-camera photos (calibrates 4.0 from STRAIGHT.*)
 uv run eye-duction images --mode sideways --plot output/timeline.png
+
+# Hybrid GP smoother + AICc-gated exponential recovery curve
+uv run eye-duction images --mode sideways --trend-model auto --plot output/timeline.png
 
 # If your camera saves horizontally mirrored selfies
 uv run eye-duction images --mirrored
