@@ -179,6 +179,22 @@ def test_hinge_linear_recovery_projects_exact_zero_crossing() -> None:
     assert math.isclose(forecast.projected_days, 9.0, abs_tol=1e-3)
 
 
+def test_real_five_day_plus_four_declining_days_activates_semiparametric_recovery() -> None:
+    """Appending 4 steady declining days to the noisy Dec 8-12 series triggers recovery cleanly."""
+    days = [0.0, 0.83, 1.84, 3.14, 4.27, 5.16, 6.16, 7.16, 8.16]
+    scores = [1.06, 1.31, 1.13, 1.72, 1.33, 1.08, 0.86, 0.68, 0.54]
+
+    analysis = fit_recovery_analysis(_make_ts(days), scores, model="auto")
+    assert analysis is not None
+    assert analysis.phase == "recovering"
+    assert analysis.recovery is not None
+    assert analysis.gp is not None
+    assert analysis.gp.prior_mean is analysis.recovery
+    assert math.isclose(analysis.recovery.turnaround_day, 3.14, abs_tol=1e-6)
+    # Semi-parametric GP forecast glides downward rather than reverting upward toward mean_y
+    assert analysis.gp.predict(days[-1] + 4.0) < analysis.gp.predict(days[-1])
+
+
 def test_gp_and_recovery_determinism() -> None:
     """Repeated fits on identical data produce bit-identical predictions and bootstrap CIs."""
     days = [float(i) for i in range(10)]

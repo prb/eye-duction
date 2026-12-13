@@ -1,4 +1,4 @@
-"""Nonlinear recovery curve modeling: Matérn-3/2 GP smoother and AICc-gated segmented recovery."""
+"""Nonlinear recovery curve modeling: Matérn-3/2 GP smoother and BIC-gated segmented recovery."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ RecoveryVariant = Literal["monotonic", "flat_hinge", "ramp_hinge"]
 
 DEFAULT_CLEARANCE_THRESHOLD = 0.2
 DEFAULT_MIN_POST_PEAK = 3
-DEFAULT_DELTA_AICC = 2.0
+DEFAULT_DELTA_BIC = 4.0
 
 _SECONDS_PER_DAY = 86_400.0
 _MAX_FORECAST_DAYS = 36_500.0
@@ -63,13 +63,12 @@ def normal_critical(confidence: float) -> float:
     return 0.5 * (lo + hi)
 
 
-def _aicc(rss: float, n: int, k_params: int) -> float | None:
-    """Small-sample corrected Akaike Information Criterion (k_params includes variance)."""
-    denom = n - k_params - 1
-    if denom < 1 or n < 1:
+def _bic(rss: float, n: int, k_params: int) -> float | None:
+    """Bayesian Information Criterion (k_params includes variance; requires n >= k_params + 2)."""
+    if n < k_params + 2 or n < 2:
         return None
     mse = max(rss / n, _RSS_FLOOR)
-    return n * math.log(mse) + 2.0 * k_params + (2.0 * k_params * (k_params + 1.0)) / denom
+    return n * math.log(mse) + k_params * math.log(n)
 
 
 @dataclass(frozen=True)
@@ -96,7 +95,7 @@ class ClearanceForecast:
 
 @dataclass(frozen=True)
 class GaussianProcessTrend:
-    """Matérn-3/2 Gaussian Process smoother with empirical constant mean."""
+    """Matérn-3/2 Gaussian Process smoother with constant or recovery-curve prior mean."""
 
     origin: datetime
     n: int
@@ -106,9 +105,33 @@ class GaussianProcessTrend:
     noise_std: float
     last_day: float
     local_slope_at_end: LocalSlope
-    _obs_days: NDArray[np.float64] = field(repr=False, compare=False)
-    _chol: NDArray[np.float64] = field(repr=False, compare=False)
-    _alpha: NDArray[np.float64] = field(repr=False, compare=False)
+    prior_mean: SegmentedRecoveryFit | None = None
+    _obs_days: NDArray[np.float64] = field(
+        default_factory=lambda: np.empty(0, dtype=np.float64), repr=False, compare=False
+    )
+    _chol: NDArray[np.float64] = field(
+        default_factory=lambda: np.empty((0, 0), dtype=np.float64), repr=False, compare=False
+    )
+    _alpha: NDArray[np.float64] = field(
+        default_factory=lambda: np.empty(0, dtype=np.float64), repr=False, compare=False
+    )
+
+    def _prior_scalar(self, day: float) -> float:
+        if self.prior_mean is not None:
+            return self.prior_mean.predict(day)
+        return self.mean_y
+
+    def _prior_vec(self, grid: NDArray[np.float64]) -> NDArray[np.float64]:
+        if self.prior_mean is not None:
+            return _eval_recovery_vec(
+                grid,
+                family=self.prior_mean.family,
+                turnaround_day=self.prior_mean.turnaround_day,
+                peak_score=self.prior_mean.peak_score,
+                pre_slope=self.prior_mean.pre_slope,
+                decay_rate=self.prior_mean.decay_rate,
+            )
+        return np.full_like(grid, self.mean_y)
 
     def _k_vec(self, day: float) -> NDArray[np.float64]:
         dist = np.abs(day - self._obs_days)
@@ -118,7 +141,7 @@ class GaussianProcessTrend:
     def predict_with_std(self, day: float) -> tuple[float, float]:
         """Return posterior (mean, std) at elapsed `day` since `origin`."""
         k_star = self._k_vec(day)
-        mean = self.mean_y + float(np.dot(k_star, self._alpha))
+        mean = self._prior_scalar(day) + float(np.dot(k_star, self._alpha))
         v = np.linalg.solve(self._chol, k_star)
         var = max(0.0, (self.signal_std**2) - float(np.dot(v, v)))
         return mean, math.sqrt(var)
@@ -126,7 +149,7 @@ class GaussianProcessTrend:
     def predict(self, day: float) -> float:
         """Evaluate the GP posterior mean at elapsed `day` since `origin`."""
         k_star = self._k_vec(day)
-        return self.mean_y + float(np.dot(k_star, self._alpha))
+        return self._prior_scalar(day) + float(np.dot(k_star, self._alpha))
 
     def evaluate_band(
         self,
@@ -149,7 +172,7 @@ class GaussianProcessTrend:
         dist = np.abs(grid[:, None] - self._obs_days[None, :])
         scaled = (_SQRT3 / self.length_scale) * dist
         k_mat = (self.signal_std**2) * (1.0 + scaled) * np.exp(-scaled)
-        means = self.mean_y + k_mat @ self._alpha
+        means = self._prior_vec(grid) + k_mat @ self._alpha
         v_mat = np.linalg.solve(self._chol, k_mat.T)
         variances = np.maximum(0.0, (self.signal_std**2) - np.sum(v_mat * v_mat, axis=0))
         half_widths = z_crit * np.sqrt(variances)
@@ -166,7 +189,7 @@ class GaussianProcessTrend:
 
 @dataclass(frozen=True)
 class SegmentedRecoveryFit:
-    """AICc-gated segmented recovery fit (exponential decay or hinge-linear)."""
+    """BIC-gated segmented recovery fit (exponential decay or hinge-linear)."""
 
     family: RecoveryFamily
     variant: RecoveryVariant
@@ -183,8 +206,8 @@ class SegmentedRecoveryFit:
     half_life_ci: tuple[float | None, float | None]
     r_squared: float
     residual_std: float
-    aicc: float
-    delta_aicc_vs_null: float
+    bic: float
+    delta_bic_vs_null: float
     post_peak_count: int
     _boot_params: tuple[tuple[float, float, float, float], ...] = field(repr=False, compare=False)
 
@@ -198,6 +221,15 @@ class SegmentedRecoveryFit:
             pre_slope=self.pre_slope,
             decay_rate=self.decay_rate,
         )
+
+    def derivative(self, day: float) -> float:
+        """Evaluate the analytical slope d/dt of the recovery curve at elapsed `day`."""
+        dt = day - self.turnaround_day
+        if dt < 0.0:
+            return self.pre_slope
+        if self.family == "exp-decay":
+            return -self.decay_rate * self.peak_score * math.exp(-self.decay_rate * dt)
+        return -self.decay_rate
 
     def evaluate_band(
         self,
@@ -323,7 +355,7 @@ class RecoveryAnalysis:
     gp: GaussianProcessTrend | None = None
     recovery: SegmentedRecoveryFit | None = None
     linear: LinearTrend | None = None
-    aicc_scores: dict[str, float] = field(default_factory=dict)
+    bic_scores: dict[str, float] = field(default_factory=dict)
 
 
 def _prepare_series(
@@ -449,13 +481,16 @@ def fit_gp_trend(
     obs_counts: Sequence[int] | None = None,
     obs_std_devs: Sequence[float | None] | None = None,
     trend_window_days: float | None = None,
+    prior_mean: SegmentedRecoveryFit | None = None,
 ) -> GaussianProcessTrend | None:
     """Fit a Matérn-3/2 Gaussian Process smoother to chronological `(timestamps, scores)`.
 
     Uses weakly-informative MAP Type-II likelihood optimization in pure NumPy so small-n
     series stay smooth and never collapse to noisy interpolation. When multi-shot daily
     counts and SDs are supplied, observation noise incorporates pooled within-day variance
-    scaled by `1 / count`.
+    scaled by `1 / count`. When `prior_mean` is provided (semi-parametric GP in recovering
+    phase), the GP models smooth residuals around the parametric recovery trajectory so
+    forecast extrapolation follows the healing curve instead of reverting to the mean.
     """
     prepared = _prepare_series(
         timestamps,
@@ -469,7 +504,18 @@ def fit_gp_trend(
     origin, xs, ys, counts_sorted, sds_sorted = prepared
     n = len(xs)
     mean_y = float(np.mean(ys))
-    centered_y = ys - mean_y
+    if prior_mean is not None:
+        prior_obs = _eval_recovery_vec(
+            xs,
+            family=prior_mean.family,
+            turnaround_day=prior_mean.turnaround_day,
+            peak_score=prior_mean.peak_score,
+            pre_slope=prior_mean.pre_slope,
+            decay_rate=prior_mean.decay_rate,
+        )
+        centered_y = ys - prior_obs
+    else:
+        centered_y = ys - mean_y
     span = float(xs[-1] - xs[0])
     dist_mat = np.abs(xs[:, None] - xs[None, :])
 
@@ -490,10 +536,10 @@ def fit_gp_trend(
     ell_max = max(30.0, 3.0 * span)
     prior_ell = min(ell_max, max(6.0, 0.55 * span))
 
-    y_std = float(np.std(ys, ddof=1)) if n >= 2 else 0.3
+    res_std = float(np.std(centered_y, ddof=1)) if n >= 2 else 0.3
     sf_min = 0.10
     sf_max = 2.50
-    prior_sf = min(sf_max, max(0.35, y_std))
+    prior_sf = min(sf_max, max(0.25 if prior_mean is not None else 0.35, res_std))
     sn_max = 1.50
 
     prior_log_ell = math.log(prior_ell)
@@ -578,7 +624,8 @@ def fit_gp_trend(
     last_day = float(xs[-1])
     diff = last_day - xs
     dk = -(3.0 * (sf**2) / (ell**2)) * diff * np.exp(-(_SQRT3 / ell) * np.abs(diff))
-    slope_mean = float(np.dot(dk, alpha))
+    prior_deriv = prior_mean.derivative(last_day) if prior_mean is not None else 0.0
+    slope_mean = prior_deriv + float(np.dot(dk, alpha))
     v_dk = np.linalg.solve(chol, dk)
     prior_slope_var = 3.0 * (sf**2) / (ell**2)
     slope_var = max(0.0, prior_slope_var - float(np.dot(v_dk, v_dk)))
@@ -592,6 +639,7 @@ def fit_gp_trend(
         noise_std=sn,
         last_day=last_day,
         local_slope_at_end=LocalSlope(rate_per_day=slope_mean, std_error=math.sqrt(slope_var)),
+        prior_mean=prior_mean,
         _obs_days=xs,
         _chol=chol,
         _alpha=alpha,
@@ -809,24 +857,24 @@ def _ols_slope(xs: NDArray[np.float64], ys: NDArray[np.float64]) -> float:
     return float(np.sum((xs - mx) * (ys - my))) / sxx
 
 
-def _null_models_rss_aicc(
+def _null_models_rss_bic(
     xs: NDArray[np.float64],
     ys: NDArray[np.float64],
 ) -> tuple[float, float | None, float, float, float | None, float | None]:
-    """Return (rss_plateau, aicc_plateau, slope_lin, rss_lin, aicc_lin, aicc_nondec_lin)."""
+    """Return (rss_plateau, bic_plateau, slope_lin, rss_lin, bic_lin, bic_nondec_lin)."""
     n = len(xs)
     mean_y = float(np.mean(ys))
     rss_plateau = float(np.sum((ys - mean_y) ** 2))
-    aicc_plateau = _aicc(rss_plateau, n, k_params=2)
+    bic_plateau = _bic(rss_plateau, n, k_params=2)
 
     slope = _ols_slope(xs, ys)
     intercept = mean_y - slope * float(np.mean(xs))
     rss_lin = float(np.sum((ys - (intercept + slope * xs)) ** 2))
-    aicc_lin = _aicc(rss_lin, n, k_params=3)
+    bic_lin = _bic(rss_lin, n, k_params=3)
 
     # Non-recovering linear null constrains slope >= 0
-    aicc_nondec = aicc_lin if slope >= 0.0 else _aicc(rss_plateau, n, k_params=3)
-    return rss_plateau, aicc_plateau, slope, rss_lin, aicc_lin, aicc_nondec
+    bic_nondec = bic_lin if slope >= 0.0 else _bic(rss_plateau, n, k_params=3)
+    return rss_plateau, bic_plateau, slope, rss_lin, bic_lin, bic_nondec
 
 
 def _bootstrap_recovery(
@@ -934,7 +982,7 @@ class _CandidateFit:
     decay_rate: float
     rss: float
     k_params: int
-    aicc: float
+    bic: float
     post_peak_count: int
 
 
@@ -944,19 +992,19 @@ def fit_segmented_recovery(
     *,
     family: RecoveryFamily = "exp-decay",
     min_post_peak: int = DEFAULT_MIN_POST_PEAK,
-    delta_aicc: float = DEFAULT_DELTA_AICC,
+    delta_bic: float = DEFAULT_DELTA_BIC,
     trend_window_days: float | None = None,
 ) -> tuple[RecoveryPhase, SegmentedRecoveryFit | None, dict[str, float]]:
-    """Run AICc-gated recovery regime detection and segmented recovery fitting.
+    """Run BIC-gated recovery regime detection and segmented recovery fitting.
 
-    Returns `(phase, fit_or_none, aicc_scores)`. Only returns a `SegmentedRecoveryFit`
-    (and `phase == "recovering"`) when a multi-day downslope clears both AICc dominance
+    Returns `(phase, fit_or_none, bic_scores)`. Only returns a `SegmentedRecoveryFit`
+    (and `phase == "recovering"`) when a multi-day downslope clears both BIC dominance
     over the non-recovering null and minimum post-peak/drop guardrails.
     """
     if min_post_peak < 2:
         raise ValueError("min_post_peak must be >= 2")
-    if delta_aicc < 0.0:
-        raise ValueError("delta_aicc must be non-negative")
+    if delta_bic < 0.0:
+        raise ValueError("delta_bic must be non-negative")
 
     prepared = _prepare_series(timestamps, scores, trend_window_days=trend_window_days)
     if prepared is None:
@@ -964,20 +1012,20 @@ def fit_segmented_recovery(
     origin, xs, ys, _, _ = prepared
     n = len(xs)
 
-    rss_plateau, aicc_plateau, lin_slope, _rss_lin, aicc_lin, aicc_nondec = _null_models_rss_aicc(
+    rss_plateau, bic_plateau, lin_slope, _rss_lin, bic_lin, bic_nondec = _null_models_rss_bic(
         xs, ys
     )
-    aicc_scores: dict[str, float] = {}
-    if aicc_plateau is not None:
-        aicc_scores["plateau"] = aicc_plateau
-    if aicc_lin is not None:
-        aicc_scores["linear"] = aicc_lin
+    bic_scores: dict[str, float] = {}
+    if bic_plateau is not None:
+        bic_scores["plateau"] = bic_plateau
+    if bic_lin is not None:
+        bic_scores["linear"] = bic_lin
 
-    if aicc_plateau is None:
-        return "insufficient_data", None, aicc_scores
+    if bic_plateau is None:
+        return "insufficient_data", None, bic_scores
 
-    null_candidates = [v for v in (aicc_plateau, aicc_nondec) if v is not None]
-    best_null_aicc = min(null_candidates)
+    null_candidates = [v for v in (bic_plateau, bic_nondec) if v is not None]
+    best_null_bic = min(null_candidates)
 
     candidates: list[_CandidateFit] = []
     fit_fn = _fit_exp_at_knot if family == "exp-decay" else _fit_hinge_linear_at_knot
@@ -985,9 +1033,9 @@ def fit_segmented_recovery(
     # 1. Monotonic recovery from day 0 (handles tracking that started after the peak)
     if n >= max(5, min_post_peak + 1):
         yp0, _, rate0, rss0 = fit_fn(xs, ys, 0.0, allow_pre_ramp=False)
-        aicc0 = _aicc(rss0, n, k_params=3)
-        if aicc0 is not None:
-            aicc_scores[f"{family}_monotonic"] = aicc0
+        bic0 = _bic(rss0, n, k_params=3)
+        if bic0 is not None:
+            bic_scores[f"{family}_monotonic"] = bic0
             candidates.append(
                 _CandidateFit(
                     variant="monotonic",
@@ -997,7 +1045,7 @@ def fit_segmented_recovery(
                     decay_rate=rate0,
                     rss=rss0,
                     k_params=3,
-                    aicc=aicc0,
+                    bic=bic0,
                     post_peak_count=n - 1,
                 )
             )
@@ -1014,8 +1062,8 @@ def fit_segmented_recovery(
 
         # Flat-then-decay (K = 4: tp, yp, rate, sigma^2)
         yp_f, _, rate_f, rss_f = fit_fn(xs, ys, tp, allow_pre_ramp=False)
-        aicc_f = _aicc(rss_f, n, k_params=4)
-        if aicc_f is not None and (best_flat is None or aicc_f < best_flat.aicc):
+        bic_f = _bic(rss_f, n, k_params=4)
+        if bic_f is not None and (best_flat is None or bic_f < best_flat.bic):
             best_flat = _CandidateFit(
                 variant="flat_hinge",
                 turnaround_day=tp,
@@ -1024,15 +1072,15 @@ def fit_segmented_recovery(
                 decay_rate=rate_f,
                 rss=rss_f,
                 k_params=4,
-                aicc=aicc_f,
+                bic=bic_f,
                 post_peak_count=post_count,
             )
 
         # Ramp-then-decay (K = 5: tp, yp, b_pre, rate, sigma^2)
         if idx >= 1:
             yp_r, bp_r, rate_r, rss_r = fit_fn(xs, ys, tp, allow_pre_ramp=True)
-            aicc_r = _aicc(rss_r, n, k_params=5)
-            if aicc_r is not None and (best_ramp is None or aicc_r < best_ramp.aicc):
+            bic_r = _bic(rss_r, n, k_params=5)
+            if bic_r is not None and (best_ramp is None or bic_r < best_ramp.bic):
                 best_ramp = _CandidateFit(
                     variant="ramp_hinge",
                     turnaround_day=tp,
@@ -1041,22 +1089,22 @@ def fit_segmented_recovery(
                     decay_rate=rate_r,
                     rss=rss_r,
                     k_params=5,
-                    aicc=aicc_r,
+                    bic=bic_r,
                     post_peak_count=post_count,
                 )
 
     if best_flat is not None:
-        aicc_scores[f"{family}_flat_hinge"] = best_flat.aicc
+        bic_scores[f"{family}_flat_hinge"] = best_flat.bic
         candidates.append(best_flat)
     if best_ramp is not None:
-        aicc_scores[f"{family}_ramp_hinge"] = best_ramp.aicc
+        bic_scores[f"{family}_ramp_hinge"] = best_ramp.bic
         candidates.append(best_ramp)
 
     # Filter candidates through statistical guardrails
     valid_candidates: list[_CandidateFit] = []
     for cand in candidates:
-        delta_vs_null = best_null_aicc - cand.aicc
-        if delta_vs_null < delta_aicc:
+        delta_vs_null = best_null_bic - cand.bic
+        if delta_vs_null < delta_bic:
             continue
         # For exp-decay, check plausible half-life bounds strictly inside search box
         if family == "exp-decay":
@@ -1083,17 +1131,17 @@ def fit_segmented_recovery(
             decay_rate=cand.decay_rate,
         )
         drop = cand.peak_score - y_end_hat
-        if drop < max(0.15, 1.0 * sigma_hat):
+        if drop < max(0.20, 1.5 * sigma_hat):
             continue
 
         valid_candidates.append(cand)
 
     if not valid_candidates:
-        if aicc_lin is not None and (aicc_plateau - aicc_lin) >= delta_aicc and lin_slope > 0.0:
-            return "worsening", None, aicc_scores
-        return "plateau", None, aicc_scores
+        if bic_lin is not None and (bic_plateau - bic_lin) >= delta_bic and lin_slope > 0.0:
+            return "worsening", None, bic_scores
+        return "plateau", None, bic_scores
 
-    winner = min(valid_candidates, key=lambda c: c.aicc)
+    winner = min(valid_candidates, key=lambda c: c.bic)
     df_win = max(1, n - (winner.k_params - 1))
     res_std = math.sqrt(max(0.0, winner.rss) / df_win)
     r_squared = (
@@ -1148,12 +1196,12 @@ def fit_segmented_recovery(
         half_life_ci=half_life_ci,
         r_squared=r_squared,
         residual_std=res_std,
-        aicc=winner.aicc,
-        delta_aicc_vs_null=best_null_aicc - winner.aicc,
+        bic=winner.bic,
+        delta_bic_vs_null=best_null_bic - winner.bic,
         post_peak_count=winner.post_peak_count,
         _boot_params=boot_params,
     )
-    return "recovering", fit, aicc_scores
+    return "recovering", fit, bic_scores
 
 
 def fit_recovery_analysis(
@@ -1166,7 +1214,7 @@ def fit_recovery_analysis(
     obs_std_devs: Sequence[float | None] | None = None,
     trend_window_days: float | None = None,
     min_post_peak: int = DEFAULT_MIN_POST_PEAK,
-    delta_aicc: float = DEFAULT_DELTA_AICC,
+    delta_bic: float = DEFAULT_DELTA_BIC,
 ) -> RecoveryAnalysis | None:
     """Fit the requested recovery / trend model to chronological `(timestamps, scores)`."""
     if model not in ("linear", "auto", "gp", "exp-decay", "hinge-linear"):
@@ -1205,8 +1253,7 @@ def fit_recovery_analysis(
             linear=linear_fit,
         )
 
-    gp_fit: GaussianProcessTrend | None = None
-    if model in ("auto", "gp"):
+    if model == "gp":
         gp_fit = fit_gp_trend(
             timestamps,
             scores,
@@ -1214,14 +1261,12 @@ def fit_recovery_analysis(
             obs_std_devs=obs_std_devs,
             trend_window_days=trend_window_days,
         )
-
-    if model == "gp":
-        phase_gp, _, aicc_scores = fit_segmented_recovery(
+        phase_gp, _, bic_scores = fit_segmented_recovery(
             timestamps,
             scores,
             family="exp-decay",
             min_post_peak=min_post_peak,
-            delta_aicc=delta_aicc,
+            delta_bic=delta_bic,
             trend_window_days=trend_window_days,
         )
         return RecoveryAnalysis(
@@ -1232,18 +1277,33 @@ def fit_recovery_analysis(
             clearance_threshold=clearance_threshold,
             gp=gp_fit,
             linear=linear_fit,
-            aicc_scores=aicc_scores,
+            bic_scores=bic_scores,
         )
 
     family: RecoveryFamily = "hinge-linear" if model == "hinge-linear" else "exp-decay"
-    phase_rec, rec_fit, aicc_scores = fit_segmented_recovery(
+    phase_rec, rec_fit, bic_scores = fit_segmented_recovery(
         timestamps,
         scores,
         family=family,
         min_post_peak=min_post_peak,
-        delta_aicc=delta_aicc,
+        delta_bic=delta_bic,
         trend_window_days=trend_window_days,
     )
+
+    gp_auto: GaussianProcessTrend | None = None
+    if model == "auto":
+        # Semi-parametric GP: constant prior mean pre-recovery; recovery curve prior mean
+        # once gated into recovering so forecast bands glide smoothly downward instead of
+        # snapping back toward the historical mean.
+        gp_auto = fit_gp_trend(
+            timestamps,
+            scores,
+            obs_counts=obs_counts,
+            obs_std_devs=obs_std_devs,
+            trend_window_days=trend_window_days,
+            prior_mean=rec_fit,
+        )
+
     target = 0.0 if family == "hinge-linear" else clearance_threshold
     return RecoveryAnalysis(
         model=model,
@@ -1251,8 +1311,8 @@ def fit_recovery_analysis(
         origin=origin,
         n=n,
         clearance_threshold=target,
-        gp=gp_fit,
+        gp=gp_auto,
         recovery=rec_fit,
         linear=linear_fit,
-        aicc_scores=aicc_scores,
+        bic_scores=bic_scores,
     )

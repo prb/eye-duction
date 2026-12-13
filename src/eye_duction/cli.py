@@ -704,9 +704,9 @@ def build_parser() -> argparse.ArgumentParser:
         default="linear",
         help=(
             "Trend / recovery model for summary and timeline plot: 'linear' (OLS + Fieller "
-            "cone, default), 'auto' (Matérn-3/2 GP smoother + AICc-gated exponential recovery "
+            "cone, default), 'auto' (Matérn-3/2 GP smoother + BIC-gated exponential recovery "
             "once a multi-day downslope is supported), 'gp' (GP smoother only), 'exp-decay' "
-            "(AICc-gated segmented exponential decay), or 'hinge-linear' (AICc-gated segmented "
+            "(BIC-gated segmented exponential decay), or 'hinge-linear' (BIC-gated segmented "
             "linear decline to 0.0)"
         ),
     )

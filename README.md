@@ -67,10 +67,10 @@ This writes:
 Pass `--trend-model` to choose how the timeline curve and recovery projection are fitted:
 
 - **`--trend-model linear` (default):** Global OLS linear trend with nested 68%/95% Student-$t$ confidence cones and exact Fieller projected `0.0` crossing interval.
-- **`--trend-model auto`:** Hybrid **Matérn-3/2 Gaussian Process smoother + AICc-gated exponential recovery**. The GP always renders a smooth, honest curve and nested 68%/95% uncertainty bands (incorporating pooled within-day shot variance when multiple photos exist per day) without assuming a turnaround. An exponential recovery tail ($y_p e^{-k(t - t_p)_+}$) with half-life $t_{1/2}$ and projected clearance date (`--clearance-threshold`, default `0.2`, bootstrap 95% CI) activates only once a sustained multi-day downslope clears small-sample AICc ($\Delta\text{AICc} \ge 2.0$) and post-peak support ($\ge 3$ post-peak days) gates.
+- **`--trend-model auto`:** Hybrid **Matérn-3/2 Gaussian Process smoother + BIC-gated exponential recovery**. Pre-recovery, the GP renders a calm, conservative smooth curve and nested 68%/95% uncertainty bands (incorporating pooled within-day shot variance when multiple photos exist per day) without assuming a turnaround. Once a sustained multi-day downslope clears BIC ($\Delta\text{BIC} \ge 4.0$) and post-peak support ($\ge 3$ post-peak days) gates, an exponential recovery tail ($y_p e^{-k(t - t_p)_+}$) activates with half-life $t_{1/2}$ and projected clearance date (`--clearance-threshold`, default `0.2`, bootstrap 95% CI), and serves as the GP's prior mean so forecast bands glide smoothly downward.
 - **`--trend-model gp`:** Pure Matérn-3/2 GP smoother and local daily rate without parametric recovery extrapolation.
-- **`--trend-model exp-decay`:** AICc-gated segmented exponential decay with bootstrap confidence bands and projected clearance (`--clearance-threshold`, default `0.2`).
-- **`--trend-model hinge-linear`:** AICc-gated segmented linear recovery with bootstrap confidence bands and exact `0.0` crossing projection.
+- **`--trend-model exp-decay`:** BIC-gated segmented exponential decay with bootstrap confidence bands and projected clearance (`--clearance-threshold`, default `0.2`).
+- **`--trend-model hinge-linear`:** BIC-gated segmented linear recovery with bootstrap confidence bands and exact `0.0` crossing projection.
 
 ### Calibration
 
