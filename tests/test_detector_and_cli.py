@@ -7,6 +7,7 @@ import shutil
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
@@ -14,6 +15,7 @@ import pytest
 from eye_duction.cli import build_parser, main, process_directory
 from eye_duction.detector import (
     DetectionError,
+    EyeDetectionResult,
     MeasuredEye,
     PoseSkippedError,
     RightEyeDetector,
@@ -650,9 +652,11 @@ def test_left_eye_mirror_symmetry_axial_and_sideways(monkeypatch: pytest.MonkeyP
             mode="axial",
             eye="left",
         )
-        # Both eyes are measured on the same images, so the anchors do not depend on `eye`.
+        # Both eyes are measured on the same images, so the STRAIGHT anchor does not depend on
+        # `eye`. OTHER_EYE.png abducts the left eye, so it only anchors 0.0 for the right eye.
         assert cal_l.straight_ahead_ratio == pytest.approx(cal_r.straight_ahead_ratio, abs=1e-12)
-        assert cal_l.buried_pupil_ratio is not None
+        assert cal_r.buried_pupil_ratio is not None
+        assert cal_l.buried_pupil_ratio is None
         cal_sw = calibrate_from_references(
             detector,
             straight_path=STRAIGHT_REF,
@@ -735,7 +739,7 @@ def test_both_eyes_share_one_landmark_detection_on_the_input_image(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Both eyes of one photo use the same MediaPipe pass over the un-mirrored input (#26)."""
-    rgb = load_image_rgb(SAMPLE_IMAGE)
+    rgb = load_image_rgb(STRAIGHT_REF)  # full face: both eyes in frame
     with RightEyeDetector(allow_download=False) as detector:
         real_coarse = detector._detect_coarse_landmarks
         seen: list[tuple[str, bool]] = []
@@ -756,6 +760,123 @@ def test_both_eyes_share_one_landmark_detection_on_the_input_image(
     assert res_l.full_face == res_r.full_face
     # The two eyes sit on opposite halves of the face in the input image.
     assert res_r.geometry.pupil_center.x < res_l.geometry.pupil_center.x
+
+
+def test_eye_outside_the_image_is_rejected() -> None:
+    """A single-eye close-up of the right eye cannot be measured as the left eye."""
+    rgb = load_image_rgb(SAMPLE_IMAGE)  # right-eye close-up; left-eye mesh is off-image
+    with RightEyeDetector(allow_download=False) as detector:
+        assert detector.detect_rgb(rgb, mode="axial", eye="right").measurement is not None
+        with pytest.raises(DetectionError, match="left eye is not inside the image"):
+            detector.detect_rgb(rgb, mode="axial", eye="left")
+
+
+def test_close_up_padding_is_the_same_for_both_eyes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Padding fallbacks cover right- and left-eye close-ups in one eye-independent order.
+
+    Both eyes of a photo must come from the same detection (#26), so the sequence of canvases
+    MediaPipe sees cannot depend on `eye`.
+    """
+    rgb = np.full((80, 60, 3), 200, dtype=np.uint8)
+    w = rgb.shape[1]
+
+    class _NoFace:
+        def __init__(self) -> None:
+            self.canvases: list[np.ndarray] = []
+
+        def detect(self, image: Any) -> SimpleNamespace:  # mp.Image
+            self.canvases.append(np.asarray(image.numpy_view()).copy())
+            return SimpleNamespace(face_landmarks=[], facial_transformation_matrixes=[])
+
+        def close(self) -> None:
+            pass
+
+    seen: dict[str, list[np.ndarray]] = {}
+    eyes: tuple[MeasuredEye, ...] = ("right", "left")
+    with RightEyeDetector(allow_download=False) as detector:
+        for eye in eyes:
+            spy = _NoFace()
+            monkeypatch.setattr(detector, "_landmarker", spy)
+            with pytest.raises(DetectionError, match="No face landmarks"):
+                detector._detect_coarse_landmarks(rgb, eye=eye)
+            seen[eye] = spy.canvases
+        monkeypatch.undo()
+
+    assert len(seen["right"]) == len(seen["left"]) == 5
+    for a, b in zip(seen["right"], seen["left"], strict=True):
+        assert np.array_equal(a, b)
+    canvases = seen["right"]
+    # Right-eye close-up fallback first (gray canvas on the image right) ...
+    assert canvases[1].shape[1] == w + w // 2
+    assert np.all(canvases[1][:, w:] == 128) and np.all(canvases[1][:, :w] == 200)
+    # ... then the mirror-image fallback for a left-eye close-up (gray on the image left).
+    assert canvases[3].shape[1] == w + w // 2
+    assert np.all(canvases[3][:, : w // 2] == 128) and np.all(canvases[3][:, w // 2 :] == 200)
+
+
+def test_other_eye_reference_ignored_when_opposite_eye_not_abducted(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OTHER_EYE taken for the right eye must not break --eye left calibration (#27 review)."""
+    with RightEyeDetector(allow_download=False) as detector:
+        cal_left = calibrate_from_references(
+            detector,
+            straight_path=STRAIGHT_REF,
+            other_eye_path=OTHER_EYE_REF,
+            mode="axial",
+            eye="left",
+        )
+        # In OTHER_EYE.png the right eye is adducted, so it is not a valid 0.0 anchor.
+        assert cal_left.buried_pupil_ratio is None
+        res = detector.detect_rgb(load_image_rgb(STRAIGHT_REF), calibration=cal_left, eye="left")
+        assert res.measurement is not None
+
+        calls: list[Path] = []
+        real_detect_file = detector.detect_file
+
+        def _spy(path: Path, **kwargs: Any) -> EyeDetectionResult:
+            calls.append(path)
+            return real_detect_file(path, **kwargs)
+
+        monkeypatch.setattr(detector, "detect_file", _spy)
+        calibrate_from_references(
+            detector,
+            straight_path=STRAIGHT_REF,
+            other_eye_path=OTHER_EYE_REF,
+            mode="sideways",
+            eye="right",
+        )
+        assert OTHER_EYE_REF not in calls  # unused in sideways mode, so never detected
+
+    from PIL import Image
+
+    input_dir = tmp_path / "images"
+    input_dir.mkdir()
+    # Re-encoded (not byte-identical), so it is not excluded as a calibration reference.
+    Image.fromarray(load_image_rgb(STRAIGHT_REF)).save(input_dir / "straight_left.jpg", quality=95)
+    out_csv = tmp_path / "left_axial.csv"
+    rc = main(
+        [
+            str(input_dir),
+            "--eye",
+            "left",
+            "--calibrate-straight",
+            str(STRAIGHT_REF),
+            "--calibrate-other-eye",
+            str(OTHER_EYE_REF),
+            "--no-overlays",
+            "--output",
+            str(out_csv),
+        ]
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "OTHER_EYE.png was not used for the 0.0 anchor: the right eye is not abducted" in out
+    with out_csv.open(encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    assert [r["status"] for r in rows] == ["ok"]
 
 
 def test_left_eye_sideways_pose_gating_signs(monkeypatch: pytest.MonkeyPatch) -> None:

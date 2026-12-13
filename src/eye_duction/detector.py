@@ -784,10 +784,16 @@ class RightEyeDetector:
             iris_idx, ring_idx = _MP_RIGHT_IRIS_CENTER, _MP_RIGHT_IRIS_RING
         needed = max(lat_idx, med_idx, other_lat_idx, iris_idx, *ring_idx)
         h, w = rgb.shape[:2]
+        # Padding fallbacks for tight single-eye close-ups extend the canvas where the rest of
+        # the face would be: image right for a right-eye close-up, then image left for a
+        # left-eye close-up. The order does not depend on `eye`, so both eyes of one photo
+        # always come from the same detection (and right-eye results keep their history).
         attempts: tuple[tuple[int, int, int, int], ...] = (
             (0, 0, 0, 0),
             (0, 0, 0, w // 2),
             (h // 4, h // 4, w // 4, w // 2),
+            (0, 0, w // 2, 0),
+            (h // 4, h // 4, w // 2, w // 4),
         )
 
         for top, bottom, left, right in attempts:
@@ -870,6 +876,10 @@ class RightEyeDetector:
         mp_lat, mp_med, mp_iris, mp_iris_r, full_face, head_pose = self._detect_coarse_landmarks(
             rgb, eye=eye
         )
+        # MediaPipe extrapolates a full face mesh, so on a single-eye close-up the other eye's
+        # landmarks land outside the photo. Refuse to measure an eye that is not in frame.
+        if not all(0.0 <= p.x < w and 0.0 <= p.y < h for p in (mp_lat, mp_med, mp_iris)):
+            raise DetectionError(f"The {eye} eye is not inside the image")
         work_pose = head_pose
         if flip_for_left:
             # Column c of the input is column (w - 1) - c of work_rgb; the same mapping is
@@ -1134,10 +1144,15 @@ def calibrate_from_references(
       straight-ahead lateral conjunctiva ratio ``gap / (2r)`` used as the 4.0 anchor.
     - other_eye_path: photo of the opposite (healthy) eye fully abducted to its lateral canthus
       (left eye when ``eye="right"``, right eye when ``eye="left"``); measured in its own
-      anatomical frame to establish the score = 0.0 reference in ``axial`` mode.
+      anatomical frame to establish the score = 0.0 reference in ``axial`` mode. Ignored in
+      ``sideways`` mode, which does not use it. If the opposite eye is not abducted in the
+      photo (its pupil position is not in ``[0, straight_ahead_ratio)``, e.g. a shared
+      ``OTHER_EYE`` taken for the right eye but used with ``eye="left"``), the 0.0 anchor is
+      left unset rather than producing an invalid calibration.
 
     The opposite eye is measured directly (``eye=`` the other eye) on the same image, so both
-    eyes come from one landmark detection and the anchors do not depend on ``eye``.
+    eyes of a reference photo come from one landmark detection and the ``STRAIGHT`` anchors do
+    not depend on ``eye``.
     """
     opposite: MeasuredEye = "left" if eye == "right" else "right"
     straight_pupil = DEFAULT_STRAIGHT_AHEAD_RATIO
@@ -1177,9 +1192,11 @@ def calibrate_from_references(
             if gap_vals:
                 straight_gap_over_2r = float(np.mean(gap_vals))
 
-    if other_eye_path is not None:
+    if other_eye_path is not None and mode == "axial":
         other_res = detector.detect_file(other_eye_path, mirrored=mirrored, eye=opposite)
-        if other_res.measurement is not None:
+        if other_res.measurement is not None and (
+            0.0 <= other_res.measurement.pupil_rel_pos < straight_pupil
+        ):
             buried_pupil = other_res.measurement.pupil_rel_pos
 
     return Calibration(

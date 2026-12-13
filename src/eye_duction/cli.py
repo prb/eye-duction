@@ -890,6 +890,13 @@ def _print_summary(
             parts.append(f"4.0 anchor={calibration.straight_ahead_ratio * 100:.1f}%")
             sources = [p.name for p in (other_ref, straight_ref) if p is not None]
             print(f"Calibration ({', '.join(sources)}): {', '.join(parts)}\n")
+            if other_ref is not None and calibration.buried_pupil_ratio is None:
+                opposite = "left" if eye == "right" else "right"
+                print(
+                    f"Note: {other_ref.name} was not used for the 0.0 anchor: the {opposite} "
+                    "eye is not abducted in it. Provide an OTHER_EYE photo with the "
+                    f"{opposite} eye fully abducted to calibrate --eye {eye}.\n"
+                )
 
         header = (
             f"{'Timestamp':<26} {'File':<16} {'Score':>6} {'Raw':>6} "
