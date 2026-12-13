@@ -29,6 +29,8 @@ DEFAULT_CLEARANCE_THRESHOLD = 0.2
 DEFAULT_MIN_POST_PEAK = 3
 DEFAULT_DELTA_BIC = 4.0
 DEFAULT_SLIP_THRESHOLD = 0.5
+DEFAULT_HOLDOUT_MIN_SLIP = 0.3
+DEFAULT_FLOOR_CI_QUANTILE = 0.16
 DEFAULT_MIN_STABLE_POST_PEAK_DAYS = 5
 DEFAULT_MAX_EXTRAPOLATION_RATIO = 2.0
 
@@ -75,6 +77,23 @@ def normal_critical(confidence: float) -> float:
         else:
             hi = mid
     return 0.5 * (lo + hi)
+
+
+def _safe_quantile(values: NDArray[np.float64], q: float) -> float:
+    """Compute linear-interpolated quantile safely when the upper tail contains +inf."""
+    if len(values) == 0:
+        return math.nan
+    ordered = np.sort(values)
+    pos = q * (len(ordered) - 1)
+    lo_idx = math.floor(pos)
+    hi_idx = math.ceil(pos)
+    lo_val = float(ordered[lo_idx])
+    hi_val = float(ordered[hi_idx])
+    if not math.isfinite(lo_val) or not math.isfinite(hi_val):
+        return math.inf if (lo_val > 0.0 or hi_val > 0.0) else -math.inf
+    if lo_idx == hi_idx:
+        return lo_val
+    return lo_val + (pos - lo_idx) * (hi_val - lo_val)
 
 
 def _bic(rss: float, n: int, k_params: int) -> float | None:
@@ -251,6 +270,13 @@ class SegmentedRecoveryFit:
     _obs_timestamps: tuple[datetime, ...] = field(default=(), repr=False, compare=False)
     _obs_days: tuple[float, ...] = field(default=(), repr=False, compare=False)
     _obs_scores: tuple[float, ...] = field(default=(), repr=False, compare=False)
+    _min_post_peak: int = field(default=DEFAULT_MIN_POST_PEAK, repr=False, compare=False)
+    _delta_bic: float = field(default=DEFAULT_DELTA_BIC, repr=False, compare=False)
+    _backtest_threshold: float | None = field(default=None, repr=False, compare=False)
+    _backtest_cutoff_projections: tuple[tuple[datetime, float], ...] = field(
+        default=(), repr=False, compare=False
+    )
+    _backtest_held_out_all_positive: bool = field(default=False, repr=False, compare=False)
 
     def predict(self, day: float) -> float:
         """Evaluate the segmented recovery curve at elapsed `day` since `origin`."""
@@ -342,8 +368,8 @@ class SegmentedRecoveryFit:
         if self.family == "hinge-linear" and target < 0.0:
             raise ValueError("threshold must be non-negative for hinge-linear")
 
-        # 1. Incomplete recovery levelling off at or above target threshold
-        if self.family == "exp-decay" and self.asymptote >= target - 1e-9:
+        # 1. Incomplete recovery levelling off reliably at or above target threshold
+        if _is_leveling_off(self.family, self.asymptote, self._boot_params, target):
             return ClearanceForecast(
                 threshold=target,
                 confidence=confidence,
@@ -412,8 +438,8 @@ class SegmentedRecoveryFit:
             arr = np.asarray(draws, dtype=np.float64)
             q_lo = 0.5 * (1.0 - confidence)
             q_hi = 0.5 * (1.0 + confidence)
-            early_q = float(np.quantile(arr, q_lo))
-            late_q = float(np.quantile(arr, q_hi))
+            early_q = _safe_quantile(arr, q_lo)
+            late_q = _safe_quantile(arr, q_hi)
             if math.isfinite(early_q) and abs(early_q) <= _MAX_FORECAST_DAYS:
                 earliest_days = early_q
             if math.isfinite(late_q) and abs(late_q) <= _MAX_FORECAST_DAYS:
@@ -1548,6 +1574,27 @@ def _compute_rolling_backtest(
     return slip_rate, tuple(cutoff_pairs), held_out_all_positive
 
 
+def _is_leveling_off(
+    family: RecoveryFamily,
+    asymptote: float,
+    boot_params: Sequence[tuple[float, float, float, float, float]],
+    threshold: float,
+) -> bool:
+    """Return True when an exp-decay floor is reliably at or above `threshold`.
+
+    Uses the 1-sigma (`DEFAULT_FLOOR_CI_QUANTILE = 0.16`) lower bootstrap quantile of the
+    asymptote draws when available so noisy borderline floor estimates do not falsely flag
+    genuine recoveries as leveling off.
+    """
+    if family != "exp-decay" or asymptote < threshold - 1e-9:
+        return False
+    if not boot_params:
+        return True
+    c_draws = np.asarray([p[4] for p in boot_params], dtype=np.float64)
+    c_lower = float(np.quantile(c_draws, DEFAULT_FLOOR_CI_QUANTILE))
+    return c_lower >= threshold - 1e-9
+
+
 def _assess_forecast_stability(
     fit: SegmentedRecoveryFit,
     *,
@@ -1555,7 +1602,7 @@ def _assess_forecast_stability(
     projected_days: float | None,
 ) -> ForecastStability:
     """Classify clearance forecast reliability from asymptote, post-peak span, slip, and horizon."""
-    if fit.family == "exp-decay" and fit.asymptote >= threshold - 1e-9:
+    if _is_leveling_off(fit.family, fit.asymptote, fit._boot_params, threshold):
         return ForecastStability(
             status="leveling_off",
             reason=f"leveling near {fit.asymptote:.2f}",
@@ -1568,9 +1615,12 @@ def _assess_forecast_stability(
         )
 
     slip_rate: float | None = fit.slip_rate_per_day
-    cutoff_pairs: tuple[tuple[datetime, float], ...] = ()
-    held_out_all_pos = False
-    if fit._obs_timestamps and len(fit._obs_days) == len(fit._obs_scores):
+    cutoff_pairs: tuple[tuple[datetime, float], ...] = fit._backtest_cutoff_projections
+    held_out_all_pos = fit._backtest_held_out_all_positive
+    cache_hit = fit._backtest_threshold is not None and math.isclose(
+        fit._backtest_threshold, threshold, rel_tol=0.0, abs_tol=1e-9
+    )
+    if not cache_hit and fit._obs_timestamps and len(fit._obs_days) == len(fit._obs_scores):
         slip_rate, cutoff_pairs, held_out_all_pos = _compute_rolling_backtest(
             fit._obs_timestamps,
             np.asarray(fit._obs_days, dtype=np.float64),
@@ -1578,6 +1628,8 @@ def _assess_forecast_stability(
             family=fit.family,
             turnaround_day=fit.turnaround_day,
             threshold=threshold,
+            min_post_peak=fit._min_post_peak,
+            delta_bic=fit._delta_bic,
         )
 
     if slip_rate is not None and slip_rate >= DEFAULT_SLIP_THRESHOLD:
@@ -1590,7 +1642,7 @@ def _assess_forecast_stability(
             reason=f"slipping {slip_rate:+.1f}d/d",
         )
 
-    if held_out_all_pos:
+    if held_out_all_pos and (slip_rate is None or slip_rate >= DEFAULT_HOLDOUT_MIN_SLIP):
         return ForecastStability(
             status="slipping",
             slip_rate_per_day=slip_rate,
@@ -1598,6 +1650,16 @@ def _assess_forecast_stability(
             cutoff_projections=cutoff_pairs,
             held_out_all_positive=True,
             reason="recent points above forecast",
+        )
+
+    if projected_days is None and fit.family == "exp-decay" and fit.asymptote >= threshold - 1e-9:
+        return ForecastStability(
+            status="provisional",
+            slip_rate_per_day=slip_rate,
+            cutoff_count=len(cutoff_pairs),
+            cutoff_projections=cutoff_pairs,
+            held_out_all_positive=held_out_all_pos,
+            reason=f"uncertain floor ~{fit.asymptote:.2f}",
         )
 
     post_span = max(1.0, fit.last_day - fit.turnaround_day)
@@ -1610,7 +1672,7 @@ def _assess_forecast_stability(
             slip_rate_per_day=slip_rate,
             cutoff_count=len(cutoff_pairs),
             cutoff_projections=cutoff_pairs,
-            held_out_all_positive=False,
+            held_out_all_positive=held_out_all_pos,
             reason=">2x observed recovery span",
         )
 
@@ -1619,7 +1681,7 @@ def _assess_forecast_stability(
         slip_rate_per_day=slip_rate,
         cutoff_count=len(cutoff_pairs),
         cutoff_projections=cutoff_pairs,
-        held_out_all_positive=False,
+        held_out_all_positive=held_out_all_pos,
     )
 
 
@@ -1696,8 +1758,8 @@ def fit_segmented_recovery(
                 ],
                 dtype=np.float64,
             )
-            hl_lo = float(np.quantile(hl_draws, 0.025))
-            hl_hi = float(np.quantile(hl_draws, 0.975))
+            hl_lo = _safe_quantile(hl_draws, 0.025)
+            hl_hi = _safe_quantile(hl_draws, 0.975)
             half_life_ci = (
                 hl_lo if math.isfinite(hl_lo) else None,
                 hl_hi if math.isfinite(hl_hi) else None,
@@ -1705,10 +1767,13 @@ def fit_segmented_recovery(
 
     target = 0.0 if family == "hinge-linear" else clearance_threshold
     slip_rate: float | None = None
-    if winner.post_peak_days >= DEFAULT_MIN_STABLE_POST_PEAK_DAYS and (
-        family == "hinge-linear" or winner.asymptote < target - 1e-9
+    backtest_threshold: float | None = None
+    backtest_cutoffs: tuple[tuple[datetime, float], ...] = ()
+    backtest_held_out_all_pos = False
+    if winner.post_peak_days >= DEFAULT_MIN_STABLE_POST_PEAK_DAYS and not _is_leveling_off(
+        family, winner.asymptote, boot_params, target
     ):
-        slip_rate, _, _ = _compute_rolling_backtest(
+        slip_rate, backtest_cutoffs, backtest_held_out_all_pos = _compute_rolling_backtest(
             ordered_ts,
             xs,
             ys,
@@ -1718,6 +1783,7 @@ def fit_segmented_recovery(
             min_post_peak=min_post_peak,
             delta_bic=delta_bic,
         )
+        backtest_threshold = target
 
     turnaround_date = _safe_add_days(origin, winner.turnaround_day) or origin
     fit = SegmentedRecoveryFit(
@@ -1744,6 +1810,11 @@ def fit_segmented_recovery(
         _obs_timestamps=tuple(ordered_ts),
         _obs_days=tuple(float(v) for v in xs),
         _obs_scores=tuple(float(v) for v in ys),
+        _min_post_peak=min_post_peak,
+        _delta_bic=delta_bic,
+        _backtest_threshold=backtest_threshold,
+        _backtest_cutoff_projections=backtest_cutoffs,
+        _backtest_held_out_all_positive=backtest_held_out_all_pos,
     )
     return "recovering", fit, bic_scores
 
