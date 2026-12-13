@@ -6,6 +6,7 @@ import math
 import statistics
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Literal
 
 import pytest
 from hypothesis import given
@@ -539,6 +540,7 @@ def test_trend_window_with_fewer_than_two_days_draws_no_trend(
         show_pose_panel: bool = False,
         min_yaw_deg: float | None = None,
         max_pitch_deg: float | None = None,
+        eye: Literal["right", "left"] = "right",
     ) -> object:
         assert precomputed_trend is None
         res = real_plot_timeline(
@@ -560,6 +562,7 @@ def test_trend_window_with_fewer_than_two_days_draws_no_trend(
             show_pose_panel=show_pose_panel,
             min_yaw_deg=min_yaw_deg,
             max_pitch_deg=max_pitch_deg,
+            eye=eye,
         )
         captured.append((res, allow_refit, no_trend_subtitle))
         return res
@@ -697,6 +700,31 @@ def test_pose_panel_renders_accepted_and_skipped_points_and_respects_toggle(
         max_pitch_deg=15.0,
     )
     assert direct_path.is_file() and direct_path.stat().st_size > 5000
+
+    # Left-eye pose panel: accepted shots have negative yaw, wrong-way skipped have positive yaw
+    left_path = tmp_path / "left_pose.png"
+    left_pts = [
+        PosePoint(
+            datetime(2026, 12, 8, 14, 0, tzinfo=UTC), yaw_deg=-34.0, pitch_deg=1.0, score=0.2
+        ),
+        PosePoint(
+            datetime(2026, 12, 9, 14, 0, tzinfo=UTC), yaw_deg=36.0, pitch_deg=-2.0, skipped=True
+        ),
+        PosePoint(
+            datetime(2026, 12, 10, 14, 0, tzinfo=UTC), yaw_deg=-40.0, pitch_deg=3.0, score=0.1
+        ),
+    ]
+    plot_timeline(
+        [datetime(2026, 12, 8, 14, 0, tzinfo=UTC), datetime(2026, 12, 10, 14, 0, tzinfo=UTC)],
+        [0.2, 0.1],
+        left_path,
+        pose_points=left_pts,
+        show_pose_panel=True,
+        min_yaw_deg=25.0,
+        max_pitch_deg=15.0,
+        eye="left",
+    )
+    assert left_path.is_file() and left_path.stat().st_size > 5000
 
 
 def test_aggregate_by_day_validation() -> None:

@@ -3,9 +3,9 @@
 > [!IMPORTANT]
 > **Not a medical device:** The author is not a doctor or medical professional, and this software is not a medical device. It is an experimental tool for personal tracking only and is not intended for diagnosis, treatment, or clinical decision-making. Always consult a qualified medical or eye-care professional with any questions about eye movement or vision.
 
-Track right-eye horizontal abduction (duction) over time from daily selfie photos, producing a chronologically ordered time series on a **0.0 to 4.0** scale:
+Track right- or left-eye horizontal abduction (duction) over time from daily selfie photos (`--eye {right,left}`, default `right`), producing a chronologically ordered time series on a **0.0 to 4.0** scale:
 
-- **`0.0`** — iris fully buried on the person's right (lateral canthus)
+- **`0.0`** — iris fully buried at the eye's outer corner (lateral canthus)
 - **`4.0`** — eye pointing straight forward
 
 ![Example verification overlay showing the detected canthi, pupil, iris, and calibrated 0-4 axial ruler](docs/example_overlay.png)
@@ -17,7 +17,7 @@ Track right-eye horizontal abduction (duction) over time from daily selfie photo
 Each photo is processed through a hybrid computer-vision pipeline:
 
 1. **Capture timestamp extraction:** Reads `DateTimeOriginal` (including timezone offset and sub-second precision) from embedded EXIF or XMP metadata across PNG, JPEG, and HEIC photos. When metadata is absent, it reads the date and time from macOS Photo Booth file names (`Photo on 12-8-26 at 2.15 PM #2.jpg`, local time, minute precision, `#N` keeping same-minute shots in order) and otherwise falls back to file modification time, which copying can reset. The CSV's `timestamp_source` column records which source was used (`exif`, `xmp`, `filename`, or `mtime`).
-2. **Coarse eye localization:** Uses MediaPipe `FaceLandmarker` (with automatic border-padding fallbacks for tightly cropped close-up selfies) to locate the anatomical right eye.
+2. **Coarse eye localization:** Uses MediaPipe `FaceLandmarker` (with automatic border-padding fallbacks for tightly cropped close-up selfies) to locate the measured anatomical eye (`--eye right` or `--eye left`).
 3. **Specular highlight inpainting:** Removes corneal light reflections (e.g. overhead bathroom vanity lights) so catchlights do not distort pupil or iris detection.
 4. **Pixel-level refinement:**
    - **Pupil center:** Scores dark, high-contrast blobs inside the eye opening (supporting both circular and horizontally foreshortened elliptical pupils at extreme gaze).
@@ -53,21 +53,23 @@ uv run eye-duction tests/fixtures --reference-dir tests/fixtures --plot output/t
 
 This writes:
 
-- `output/measurements.csv` — chronological time series (`timestamp`, `score`, `score_raw`, `pupil_rel_pos`, `conjunctiva_score`, `lateral_sclera_px`, `eye_width_px`, `iris_radius_px`, `head_yaw_deg`, `head_pitch_deg`, `head_roll_deg`, `full_face`, `mode`, `conjunctiva_gap_mm`, refinement flags)
+- `output/measurements.csv` — chronological time series (`timestamp`, `score`, `score_raw`, `pupil_rel_pos`, `conjunctiva_score`, `lateral_sclera_px`, `eye_width_px`, `iris_radius_px`, `head_yaw_deg`, `head_pitch_deg`, `head_roll_deg`, `full_face`, `mode`, `eye`, `conjunctiva_gap_mm`, refinement flags)
 - `output/overlays/<name>_overlay.png` — zoomed eye crops with a calibrated **`0`–`4` ruler** along the eye axis (in `axial` mode) or the measured orange equator-ray conjunctiva wedge and estimated mm readout (in `sideways` mode), plus detected head pose for quick visual verification
 - `output/timeline.png` — optional calendar-axis time-series chart when `--plot` is provided. Multiple photos from the same calendar day (using each photo's own timezone offset — EXIF/XMP capture offset when embedded, or local machine timezone for Photo Booth names and mtimes — and keeping late-night sittings within 2 hours across midnight together) are automatically aggregated (`--daily-stat {mean,median}`, default `mean`; `--no-daily` to disable) so multi-shot sittings get equal day weight and honest degrees of freedom in the OLS linear trend line, nested 68%/95% confidence cones (`--forecast-days`, default `5`), $R^2$, and projected `0.0` date with confidence interval (individual shots and min–max whiskers are shown alongside the daily points; optional `--trend-window DAYS`, applied to raw capture timestamps before grouping, or `--no-trend`). `measurements.csv` always retains every photo as its own row.
 
 ### Measurement Modes
 
 - **`--mode axial` (default):** Frontal full-face mode that projects the pupil center onto the lateral-to-medial canthus axis $\overrightarrow{LM}$ (`0.0` = `OTHER_EYE`, `4.0` = `STRAIGHT`). Use `--max-yaw` to exclude shots where your head turned off-axis.
-- **`--mode sideways`:** Oblique "look-at-camera" mode (analogous to the clinical Kestenbaum limbus test) for photos where you turn your head ~30–45° away from the right eye while keeping it aimed toward a fixed front target. It gates shots on head pose (`--min-yaw`, default `25°`; `--max-pitch`, default `15°`; pass `0` to disable either) so wrong-way, straight-on, and overly pitched photos stay in `measurements.csv` as `status=skipped` with an explicit reason instead of polluting the series. Calibration reference files (`STRAIGHT.*`, `OTHER_EYE.*` matched by resolved path or content hash) are automatically excluded from the time series. Accepted shots fit an oblique-tolerant iris circle (up to `0.30 * W`), white-balance the eye ROI against the medial sclera, and measure visible lateral conjunctiva along 9 equator rays using Two-Valley topology. Dividing by the face-on iris diameter `2r` cancels distance and oblique eye-width foreshortening, giving an estimated millimeter readout (`11.7 * gap / (2r)`) and a `0.0`–`4.0` score anchored at `0 mm` (`0.0`) and your `STRAIGHT.*` reference (`4.0`). By default, sideways timeline charts also include a shared-axis head-pose panel beneath the score panel (`--no-pose-panel` to disable) showing yaw, pitch, the accepted yaw band, and skipped photos as hollow markers.
+- **`--mode sideways`:** Oblique "look-at-camera" mode (analogous to the clinical Kestenbaum limbus test) for photos where you turn your head ~30–45° away from the measured eye while keeping it aimed toward a fixed front target. It gates shots on head pose (`--min-yaw`, default `25°`; `--max-pitch`, default `15°`; pass `0` to disable either) so wrong-way, straight-on, and overly pitched photos stay in `measurements.csv` as `status=skipped` with an explicit reason instead of polluting the series. Calibration reference files (`STRAIGHT.*`, `OTHER_EYE.*` matched by resolved path or content hash) are automatically excluded from the time series. Accepted shots fit an oblique-tolerant iris circle (up to `0.30 * W`), white-balance the eye ROI against the medial sclera, and measure visible lateral conjunctiva along 9 equator rays using Two-Valley topology. Dividing by the face-on iris diameter `2r` cancels distance and oblique eye-width foreshortening, giving an estimated millimeter readout (`11.7 * gap / (2r)`) and a `0.0`–`4.0` score anchored at `0 mm` (`0.0`) and your `STRAIGHT.*` reference (`4.0`). By default, sideways timeline charts also include a shared-axis head-pose panel beneath the score panel (`--no-pose-panel` to disable) showing yaw, pitch, the accepted yaw band, and skipped photos as hollow markers.
 
 ### Calibration
 
 Because the medial lacrimal caruncle adds width on the nose side of the eye, a straight-ahead pupil typically sits near ~`40%` (not `50%`) of the lateral-to-medial canthus span, and a fully abducted pupil sits near ~`11%`. You can calibrate both endpoints to your own anatomy by placing two reference photos in `reference/` (gitignored; see `tests/fixtures/` for examples):
 
-- **`reference/STRAIGHT.png`** — full-face photo looking straight ahead (sets the `4.0` anchor; averages right eye and mirrored left eye when both are visible to cancel minor head yaw).
-- **`reference/OTHER_EYE.png`** — photo with the opposite (left) eye maximally abducted into its outer corner; horizontally mirrored automatically to establish the `0.0` anchor.
+- **`reference/STRAIGHT.png`** — full-face photo looking straight ahead (sets the `4.0` anchor; averages both eyes when both are visible to cancel minor head yaw).
+- **`reference/OTHER_EYE.png`** — photo with the *opposite* (healthy) eye maximally abducted into its outer corner (left eye when `--eye right`, right eye when `--eye left`); mirrored automatically onto the measured eye to establish the `0.0` anchor.
+
+When `--mirrored` is passed for cameras that save horizontally mirrored selfies, the image is un-mirrored first so `--eye right` and `--eye left` always refer to the subject's true anatomical eye.
 
 When `reference/` contains `STRAIGHT.*` and/or `OTHER_EYE.*`, calibration runs automatically. You can also control it explicitly:
 
@@ -102,11 +104,11 @@ Sideways mode mirrors the bedside duction exam with the roles swapped: the visua
 
 - **Fixed target:** Place a clear gaze target (e.g., your webcam lens or a phone propped against the monitor) at roughly eye level.
 - **Stable torso:** Keep your shoulders/chest square and still (e.g., against the desk edge) so only your head turns.
-- **Head turn direction:** Turn your head **away from the right eye** (toward your **left**, exposing the right side of your face / positive yaw, ~`30–45°`) as far as comfortable past your abduction limit while keeping your eyes locked on the target. Take 2–4 shots per sitting.
+- **Head turn direction:** Turn your head **away from the measured eye** (toward your **left** / positive yaw for `--eye right`, or toward your **right** / negative yaw for `--eye left`, ~`30–45°`) as far as comfortable past your abduction limit while keeping your eyes locked on the target. Take 2–4 shots per sitting.
 - **Consistent framing & lighting:** Keep camera distance (~100+ px eye width) and room lighting consistent across days; macOS Photo Booth filenames supply capture timestamps automatically.
 - **Pose gating & skip reasons:** In sideways mode, photos are skipped (recorded as `status=skipped` in `measurements.csv` and shown as hollow markers on the pose panel) when:
-  - `head turned the wrong way (yaw <= -15 deg)` — head turned toward the right side, hiding the right eye;
-  - `head not turned enough (yaw < --min-yaw)` — straight-on or under-turned shot (default `--min-yaw 25`);
+  - `head turned the wrong way` — head turned toward the measured eye (`yaw <= -15°` for right eye, `yaw >= +15°` for left eye);
+  - `head not turned enough` — straight-on or under-turned shot (`yaw < min_yaw` for right eye, `yaw > -min_yaw` for left eye; default `--min-yaw 25`);
   - `head pitched (|pitch| > --max-pitch)` — chin tilted too far up or down (default `--max-pitch 15`).
 - **Reading the head-pose panel:** The companion panel underneath the sideways timeline shows each shot's yaw (also encoded by dot color above) and pitch against the shaded accepted yaw band so you can see whether a day's score shift coincided with a larger or smaller head turn.
 - **For frontal (`--mode axial`) photos:** Keep your full face in frame (both eyes visible, like `tests/fixtures/STRAIGHT.png` and `OTHER_EYE.png`) and face the camera straight on rather than turning your head toward the direction of gaze. Use `head_yaw_deg` in the CSV (or `--max-yaw`) to spot or filter off-axis shots. In unmirrored photos, positive `head_yaw_deg` indicates the head is turned toward the subject's left (nose pointing right in the image) and negative indicates a turn toward the subject's right; `--mirrored` flips the sign.

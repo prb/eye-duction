@@ -10,6 +10,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 
@@ -117,6 +118,7 @@ def plot_timeline(
     show_pose_panel: bool = False,
     min_yaw_deg: float | None = None,
     max_pitch_deg: float | None = None,
+    eye: Literal["right", "left"] = "right",
 ) -> LinearTrend | None:
     """Render the time-series plot with linear trend, uncertainty cone, and optional pose panel.
 
@@ -184,7 +186,10 @@ def plot_timeline(
         y_lo = min(acc_yaws)
         y_hi = max(acc_yaws)
         if min_yaw_deg is not None and min_yaw_deg > 0.0:
-            y_lo = min(y_lo, min_yaw_deg)
+            if eye == "left":
+                y_hi = max(y_hi, -min_yaw_deg)
+            else:
+                y_lo = min(y_lo, min_yaw_deg)
         if y_hi - y_lo < 2.0:
             mid = 0.5 * (y_lo + y_hi)
             y_lo, y_hi = mid - 1.0, mid + 1.0
@@ -421,7 +426,8 @@ def plot_timeline(
         dt = plot_origin + timedelta(days=val)
         return dt.strftime(date_fmt)
 
-    ax.set_ylabel("Right Eye Duction Score (0 = buried, 4 = straight)")
+    eye_label = "Left Eye" if eye == "left" else "Right Eye"
+    ax.set_ylabel(f"{eye_label} Duction Score (0 = buried, 4 = straight)")
     ax.set_title(title, pad=22, fontweight="bold")
 
     if not include_trend:
@@ -474,7 +480,7 @@ def plot_timeline(
 
         pose_vals: list[float] = [0.0]
         if min_yaw_deg is not None and min_yaw_deg > 0.0:
-            pose_vals.append(min_yaw_deg)
+            pose_vals.append(-min_yaw_deg if eye == "left" else min_yaw_deg)
         for _, p in visible:
             pose_vals.append(p.yaw_deg)
             if p.pitch_deg is not None:
@@ -482,21 +488,32 @@ def plot_timeline(
         p_lo = min(pose_vals) - 6.0
         p_hi = max(pose_vals) + 6.0
         if min_yaw_deg is not None and min_yaw_deg > 0.0:
-            p_hi = max(p_hi, min_yaw_deg + 15.0)
+            if eye == "left":
+                p_lo = min(p_lo, -min_yaw_deg - 15.0)
+            else:
+                p_hi = max(p_hi, min_yaw_deg + 15.0)
         ax_pose.set_ylim(p_lo, p_hi)
 
         ax_pose.axhline(0.0, color="#888888", linestyle=":", linewidth=0.8, alpha=0.6, zorder=1)
         if min_yaw_deg is not None and min_yaw_deg > 0.0:
+            if eye == "left":
+                band_lo, band_hi = p_lo, -min_yaw_deg
+                thresh_line = -min_yaw_deg
+                band_lbl = f"Accepted yaw (<=-{min_yaw_deg:g} deg)"
+            else:
+                band_lo, band_hi = min_yaw_deg, p_hi
+                thresh_line = min_yaw_deg
+                band_lbl = f"Accepted yaw (>={min_yaw_deg:g} deg)"
             ax_pose.axhspan(
-                min_yaw_deg,
-                p_hi,
+                band_lo,
+                band_hi,
                 color="#2e7d32",
                 alpha=0.10,
-                label=f"Accepted yaw (>={min_yaw_deg:g} deg)",
+                label=band_lbl,
                 zorder=1,
             )
             ax_pose.axhline(
-                min_yaw_deg,
+                thresh_line,
                 color="#2e7d32",
                 linestyle="--",
                 linewidth=0.9,

@@ -23,6 +23,7 @@ from eye_duction.detector import (
     DEFAULT_SIDEWAYS_MIN_YAW_DEG,
     DetectionError,
     EyeDetectionResult,
+    MeasuredEye,
     MeasurementMode,
     PoseSkippedError,
     RightEyeDetector,
@@ -84,6 +85,7 @@ class TimeSeriesRecord:
     lateral_canthus_refined: bool | None
     medial_canthus_refined: bool | None
     mode: MeasurementMode = "axial"
+    eye: MeasuredEye = "right"
     conjunctiva_gap_mm: float | None = None
 
 
@@ -110,6 +112,7 @@ CSV_COLUMNS: tuple[str, ...] = (
     "lateral_canthus_refined",
     "medial_canthus_refined",
     "mode",
+    "eye",
     "conjunctiva_gap_mm",
     "error",
 )
@@ -203,6 +206,7 @@ def process_directory(
     model_path: Path | None = None,
     overlay_dir: Path | None = None,
     mode: MeasurementMode = "axial",
+    eye: MeasuredEye = "right",
     straight_ahead_ratio: float = DEFAULT_STRAIGHT_AHEAD_RATIO,
     buried_pupil_ratio: float | None = None,
     straight_gap_over_2r: float | None = None,
@@ -214,6 +218,8 @@ def process_directory(
     mirrored: bool = False,
 ) -> tuple[list[TimeSeriesRecord], Calibration]:
     """Process all supported images in input_dir sorted chronologically."""
+    if eye not in ("right", "left"):
+        raise ValueError(f"eye must be 'right' or 'left', got {eye!r}")
     if max_yaw_deg is not None and (not math.isfinite(max_yaw_deg) or max_yaw_deg <= 0.0):
         raise ValueError("max_yaw_deg must be positive")
     if mode == "sideways" and max_yaw_deg is not None:
@@ -261,6 +267,7 @@ def process_directory(
                 other_eye_path=other_eye_ref_path,
                 mirrored=mirrored,
                 mode=mode,
+                eye=eye,
             )
             if straight_gap_over_2r is not None and calibration.straight_gap_over_2r is None:
                 calibration = Calibration(
@@ -283,6 +290,7 @@ def process_directory(
                     rgb,
                     calibration=calibration,
                     mode=mode,
+                    eye=eye,
                     min_yaw_deg=eff_min_yaw,
                     max_pitch_deg=eff_max_pitch,
                 )
@@ -369,6 +377,7 @@ def process_directory(
                         lateral_canthus_refined=result.lateral_canthus_refined,
                         medial_canthus_refined=result.medial_canthus_refined,
                         mode=mode,
+                        eye=eye,
                         conjunctiva_gap_mm=sw_m.est_mm if sw_m is not None else None,
                     )
                 )
@@ -399,6 +408,7 @@ def process_directory(
                         lateral_canthus_refined=None,
                         medial_canthus_refined=None,
                         mode=mode,
+                        eye=eye,
                         conjunctiva_gap_mm=None,
                     )
                 )
@@ -428,6 +438,7 @@ def process_directory(
                         lateral_canthus_refined=None,
                         medial_canthus_refined=None,
                         mode=mode,
+                        eye=eye,
                         conjunctiva_gap_mm=None,
                     )
                 )
@@ -465,6 +476,7 @@ def write_csv(records: Sequence[TimeSeriesRecord], output_path: Path) -> None:
                     _fmt_bool(rec.lateral_canthus_refined),
                     _fmt_bool(rec.medial_canthus_refined),
                     rec.mode,
+                    rec.eye,
                     _fmt_float(rec.conjunctiva_gap_mm, 2),
                     rec.error,
                 ]
@@ -496,6 +508,7 @@ def write_timeline_plot(
     plot_path: Path,
     *,
     mode: MeasurementMode = "axial",
+    eye: MeasuredEye = "right",
     include_trend: bool = True,
     forecast_days: float = DEFAULT_FORECAST_DAYS,
     trend_window_days: float | None = None,
@@ -513,10 +526,11 @@ def write_timeline_plot(
 
     raw_times = [r.timestamp for r in valid]
     raw_scores = [r.score for r in valid if r.score is not None]
+    eye_title = "Left Eye" if eye == "left" else "Right Eye"
     title = (
-        "Right Eye Lateral Conjunctiva Duction Time Series"
+        f"{eye_title} Lateral Conjunctiva Duction Time Series"
         if mode == "sideways"
-        else "Right Eye Pupil Axial Position Time Series"
+        else f"{eye_title} Pupil Axial Position Time Series"
     )
 
     raw_points: list[tuple[datetime, float]] | None = None
@@ -607,6 +621,7 @@ def write_timeline_plot(
         show_pose_panel=eff_show_pose,
         min_yaw_deg=eff_min_yaw,
         max_pitch_deg=eff_max_pitch,
+        eye=eye,
     )
     return True
 
@@ -685,6 +700,7 @@ def _print_summary(
     other_ref: Path | None,
     *,
     mode: MeasurementMode = "axial",
+    eye: MeasuredEye = "right",
 ) -> None:
     if mode == "sideways":
         baseline_2r = (
@@ -699,7 +715,7 @@ def _print_summary(
             else " (default)"
         )
         print(
-            f"Mode: sideways | Calibration{src_note}: "
+            f"Mode: sideways | Eye: {eye} | Calibration{src_note}: "
             f"0.0 anchor=0.0 mm, 4.0 anchor={baseline_2r:.3f} x 2r (~{baseline_mm:.1f} mm)\n"
         )
         header = (
@@ -779,6 +795,15 @@ def build_parser() -> argparse.ArgumentParser:
             "Measurement mode: 'axial' tracks frontal pupil position along the canthus axis "
             "(default); 'sideways' measures visible lateral conjunctiva normalized by iris "
             "diameter for oblique head-turned look-at-camera photos"
+        ),
+    )
+    parser.add_argument(
+        "--eye",
+        choices=("right", "left"),
+        default="right",
+        help=(
+            "Anatomical eye to measure: 'right' (default) or 'left'. Sideways pose direction, "
+            "calibration references, overlays, and chart titles automatically follow --eye"
         ),
     )
     parser.add_argument(
@@ -952,6 +977,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         no_calibrate=args.no_calibrate,
     )
     mode: MeasurementMode = args.mode
+    eye: MeasuredEye = args.eye
     if mode == "sideways" and args.max_yaw is not None:
         parser.error(
             "--max-yaw is only supported with --mode axial "
@@ -967,6 +993,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             model_path=args.model,
             overlay_dir=overlay_dir,
             mode=mode,
+            eye=eye,
             straight_ahead_ratio=args.straight_ahead_pos,
             buried_pupil_ratio=args.buried_pos,
             straight_gap_over_2r=args.straight_gap_ratio,
@@ -986,7 +1013,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
 
     write_csv(records, args.output)
-    _print_summary(records, calibration, straight_ref, other_ref, mode=mode)
+    _print_summary(records, calibration, straight_ref, other_ref, mode=mode, eye=eye)
 
     use_daily = not args.no_daily
     daily_stat: DailyStat = args.daily_stat if args.daily_stat is not None else "mean"
@@ -1030,6 +1057,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         records,
         args.plot,
         mode=mode,
+        eye=eye,
         include_trend=not args.no_trend,
         forecast_days=args.forecast_days,
         trend_window_days=args.trend_window,

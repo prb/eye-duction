@@ -589,3 +589,203 @@ def test_cli_prints_note_when_single_day_has_multiple_shots(
     captured = capsys.readouterr().out
     assert "need >=2 distinct days" in captured
     assert "--no-daily" in captured
+
+
+def test_left_eye_mirror_symmetry_axial_and_sideways() -> None:
+    """Running eye='left' on a horizontally flipped photo mirrors right-eye geometry & pose."""
+    rgb = load_image_rgb(SAMPLE_IMAGE)
+    rgb_flipped = np.ascontiguousarray(rgb[:, ::-1, :])
+    width = rgb.shape[1]
+
+    with RightEyeDetector(allow_download=False) as detector:
+        cal_r = calibrate_from_references(
+            detector,
+            straight_path=STRAIGHT_REF,
+            other_eye_path=OTHER_EYE_REF,
+            mode="axial",
+            eye="right",
+        )
+        cal_l = calibrate_from_references(
+            detector,
+            straight_path=STRAIGHT_REF,
+            other_eye_path=OTHER_EYE_REF,
+            mode="axial",
+            eye="left",
+        )
+        assert cal_l.straight_ahead_ratio == pytest.approx(cal_r.straight_ahead_ratio, abs=1e-6)
+        assert cal_l.buried_pupil_ratio is not None
+
+        # Axial mode exact mirror symmetry
+        res_r = detector.detect_rgb(rgb, calibration=cal_r, mode="axial", eye="right")
+        res_l = detector.detect_rgb(rgb_flipped, calibration=cal_r, mode="axial", eye="left")
+        assert res_r.eye == "right"
+        assert res_l.eye == "left"
+        assert res_r.measurement is not None and res_l.measurement is not None
+        assert res_l.measurement.score == pytest.approx(res_r.measurement.score, abs=1e-9)
+        assert res_l.measurement.pupil_rel_pos == pytest.approx(
+            res_r.measurement.pupil_rel_pos, abs=1e-9
+        )
+        assert res_r.head_pose is not None and res_l.head_pose is not None
+        assert res_l.head_pose.yaw_deg == pytest.approx(-res_r.head_pose.yaw_deg, abs=1e-9)
+        assert res_l.head_pose.pitch_deg == pytest.approx(res_r.head_pose.pitch_deg, abs=1e-9)
+        assert res_l.head_pose.roll_deg == pytest.approx(-res_r.head_pose.roll_deg, abs=1e-9)
+        assert res_l.geometry.pupil_center.x == pytest.approx(
+            (width - 1) - res_r.geometry.pupil_center.x, abs=1e-6
+        )
+        assert res_l.geometry.lateral_canthus.x == pytest.approx(
+            (width - 1) - res_r.geometry.lateral_canthus.x, abs=1e-6
+        )
+        assert res_l.geometry.medial_canthus.x == pytest.approx(
+            (width - 1) - res_r.geometry.medial_canthus.x, abs=1e-6
+        )
+        assert res_l.geometry.pupil_center.y == pytest.approx(
+            res_r.geometry.pupil_center.y, abs=1e-6
+        )
+
+        # Sideways mode exact mirror symmetry (including equator axis & overlay rendering)
+        cal_sw = calibrate_from_references(
+            detector,
+            straight_path=STRAIGHT_REF,
+            mode="sideways",
+            eye="left",
+        )
+        sw_r = detector.detect_rgb(rgb, calibration=cal_sw, mode="sideways", eye="right")
+        sw_l = detector.detect_rgb(rgb_flipped, calibration=cal_sw, mode="sideways", eye="left")
+        assert sw_r.sideways is not None and sw_l.sideways is not None
+        assert sw_l.sideways.measurement.score == pytest.approx(
+            sw_r.sideways.measurement.score, abs=1e-9
+        )
+        assert sw_l.sideways.measurement.est_mm == pytest.approx(
+            sw_r.sideways.measurement.est_mm, abs=1e-9
+        )
+        assert sw_l.sideways.axis_u[0] == pytest.approx(-sw_r.sideways.axis_u[0], abs=1e-9)
+        assert sw_l.sideways.axis_u[1] == pytest.approx(sw_r.sideways.axis_u[1], abs=1e-9)
+        assert sw_r.head_pose is not None and sw_l.head_pose is not None
+        assert sw_l.head_pose.yaw_deg == pytest.approx(-sw_r.head_pose.yaw_deg, abs=1e-9)
+
+        # Overlay renders in the input image's un-mirrored coordinates without raising
+        ov_l = render_debug_overlay(rgb_flipped, sw_l)
+        assert ov_l.shape[0] > 100 and ov_l.shape[1] > 100
+
+
+def test_left_eye_sideways_pose_gating_signs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Left-eye sideways gating expects negative yaw and skips positive wrong-way turns."""
+    rgb = load_image_rgb(STRAIGHT_REF)
+    with RightEyeDetector(allow_download=False) as detector:
+        # Remember: detect_rgb mirrors work_rgb for eye='left', so _detect_coarse_landmarks
+        # sees the mirrored pose (-anatomical_yaw). Returning yaw_deg=-35 in mirrored space
+        # corresponds to anatomical yaw +35 (wrong way for left eye!).
+        monkeypatch.setattr(
+            detector,
+            "_detect_coarse_landmarks",
+            lambda _rgb: (
+                Point2D(100.0, 100.0),
+                Point2D(146.0, 100.0),
+                Point2D(123.0, 100.0),
+                10.0,
+                True,
+                HeadPose(yaw_deg=-35.0, pitch_deg=1.0, roll_deg=0.0),
+            ),
+        )
+        with pytest.raises(PoseSkippedError, match="head turned the wrong way") as wrong_exc:
+            detector.detect_rgb(rgb, mode="sideways", eye="left", min_yaw_deg=25.0)
+        assert wrong_exc.value.head_pose is not None
+        assert wrong_exc.value.head_pose.yaw_deg == pytest.approx(35.0)
+
+        # Anatomical yaw -24.9 deg (mirrored +24.9) -> under-turned for left eye (need <= -25)
+        monkeypatch.setattr(
+            detector,
+            "_detect_coarse_landmarks",
+            lambda _rgb: (
+                Point2D(100.0, 100.0),
+                Point2D(220.0, 100.0),
+                Point2D(160.0, 100.0),
+                25.0,
+                True,
+                HeadPose(yaw_deg=24.9, pitch_deg=0.0, roll_deg=0.0),
+            ),
+        )
+        with pytest.raises(PoseSkippedError, match=r"need <= -25") as under_exc:
+            detector.detect_rgb(rgb, mode="sideways", eye="left", min_yaw_deg=25.0)
+        assert under_exc.value.head_pose is not None
+        assert under_exc.value.head_pose.yaw_deg == pytest.approx(-24.9)
+
+
+def test_cli_left_eye_and_mirrored_flag(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """CLI --eye left writes eye=left in CSV, prints Eye: left, and composes with --mirrored."""
+    from PIL import Image
+
+    input_dir = tmp_path / "images"
+    input_dir.mkdir()
+    # Save a mirrored copy of SAMPLE_IMAGE: with --eye left (unmirrored), the right eye
+    # in SAMPLE_IMAGE becomes a left eye; with --mirrored --eye right, un-mirroring restores right.
+    sample_rgb = load_image_rgb(SAMPLE_IMAGE)
+    flipped_path = input_dir / "flipped_sample.png"
+    Image.fromarray(sample_rgb[:, ::-1, :]).save(flipped_path)
+
+    out_left_csv = tmp_path / "left.csv"
+    out_left_plot = tmp_path / "left_timeline.png"
+    out_left_ov = tmp_path / "left_overlays"
+    rc_left = main(
+        [
+            str(input_dir),
+            "--eye",
+            "left",
+            "--mode",
+            "sideways",
+            "--min-yaw",
+            "0",
+            "--reference-dir",
+            str(FIXTURES_DIR),
+            "--output",
+            str(out_left_csv),
+            "--overlay-dir",
+            str(out_left_ov),
+            "--plot",
+            str(out_left_plot),
+        ]
+    )
+    assert rc_left == 0
+    out_text = capsys.readouterr().out
+    assert "Eye: left" in out_text
+    assert (out_left_ov / "flipped_sample_overlay.png").is_file()
+    assert out_left_plot.is_file()
+
+    with out_left_csv.open(encoding="utf-8") as f:
+        left_rows = list(csv.DictReader(f))
+    assert len(left_rows) == 1
+    assert left_rows[0]["eye"] == "left"
+    assert left_rows[0]["status"] == "ok"
+    assert float(left_rows[0]["head_yaw_deg"]) < -5.0
+
+    # --mirrored --eye right on the same flipped file un-mirrors it first and measures right eye
+    out_mir_csv = tmp_path / "mirrored_right.csv"
+    rc_mir = main(
+        [
+            str(input_dir),
+            "--eye",
+            "right",
+            "--mirrored",
+            "--mode",
+            "sideways",
+            "--min-yaw",
+            "0",
+            "--reference-dir",
+            str(FIXTURES_DIR),
+            "--no-overlays",
+            "--output",
+            str(out_mir_csv),
+        ]
+    )
+    assert rc_mir == 0
+    with out_mir_csv.open(encoding="utf-8") as f:
+        mir_rows = list(csv.DictReader(f))
+    assert len(mir_rows) == 1
+    assert mir_rows[0]["eye"] == "right"
+    assert float(mir_rows[0]["score"]) == pytest.approx(float(left_rows[0]["score"]), abs=1e-3)
+    assert float(mir_rows[0]["head_yaw_deg"]) == pytest.approx(
+        -float(left_rows[0]["head_yaw_deg"]), abs=0.2
+    )
