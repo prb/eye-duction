@@ -43,7 +43,13 @@ from eye_duction.plotting import (
     format_trend_summary,
     plot_timeline,
 )
-from eye_duction.trend import LinearTrend, fit_linear_trend
+from eye_duction.trend import (
+    DailyAggregate,
+    DailyStat,
+    LinearTrend,
+    aggregate_by_day,
+    fit_linear_trend,
+)
 
 
 @dataclass(frozen=True)
@@ -403,43 +409,135 @@ def write_timeline_plot(
     forecast_days: float = DEFAULT_FORECAST_DAYS,
     trend_window_days: float | None = None,
     precomputed_trend: LinearTrend | None = None,
+    daily: bool = True,
+    daily_stat: DailyStat = "mean",
 ) -> bool:
-    """Plot the duction score time series with optional trend & hurricane cone."""
+    """Plot the duction score time series with optional daily aggregation & trend cone."""
     valid = [r for r in records if r.status == "ok" and r.score is not None]
     if not valid:
         return False
 
-    times = [r.timestamp for r in valid]
-    scores = [r.score for r in valid if r.score is not None]
+    raw_times = [r.timestamp for r in valid]
+    raw_scores = [r.score for r in valid if r.score is not None]
     title = (
         "Right Eye Lateral Conjunctiva Duction Time Series"
         if mode == "sideways"
         else "Right Eye Pupil Axial Position Time Series"
     )
+
+    raw_points: list[tuple[datetime, float]] | None = None
+    spread_bars: list[tuple[float, float]] | None = None
+    point_label = "Measurements"
+    resolved_trend = precomputed_trend
+    no_trend_subtitle: str | None = None
+
+    if daily:
+        aggs = aggregate_by_day(raw_times, raw_scores, stat=daily_stat)
+        plot_times = [a.timestamp for a in aggs]
+        plot_scores = [a.value for a in aggs]
+        if any(a.count > 1 for a in aggs):
+            raw_points = list(zip(raw_times, raw_scores, strict=True))
+            spread_bars = [(a.min_value, a.max_value) for a in aggs]
+            point_label = f"Daily {daily_stat}"
+        if include_trend and resolved_trend is None:
+            resolved_trend, _ = _compute_records_trend(
+                records,
+                trend_window_days=trend_window_days,
+                daily=True,
+                daily_stat=daily_stat,
+            )
+        if include_trend and resolved_trend is None:
+            if len(aggs) < 2 and len(valid) >= 2:
+                no_trend_subtitle = "Need >=2 distinct days for daily trend (use --no-daily)"
+            elif trend_window_days is not None and len(aggs) >= 2:
+                no_trend_subtitle = "Fewer than 2 distinct days within --trend-window"
+    else:
+        plot_times = raw_times
+        plot_scores = raw_scores
+
     plot_timeline(
-        times,
-        scores,
+        plot_times,
+        plot_scores,
         plot_path,
         include_trend=include_trend,
         forecast_days=forecast_days,
-        trend_window_days=trend_window_days,
-        precomputed_trend=precomputed_trend,
+        trend_window_days=None if daily else trend_window_days,
+        precomputed_trend=resolved_trend,
+        allow_refit=not daily,
+        no_trend_subtitle=no_trend_subtitle,
         title=title,
+        raw_points=raw_points,
+        spread_bars=spread_bars,
+        point_label=point_label,
     )
     return True
+
+
+def _filter_raw_trend_window(
+    times: Sequence[datetime],
+    scores: Sequence[float],
+    trend_window_days: float,
+) -> tuple[list[datetime], list[float]]:
+    """Restrict raw `(times, scores)` to shots within `trend_window_days` of the latest shot."""
+    if trend_window_days <= 0.0:
+        raise ValueError("trend_window_days must be positive")
+    if not times:
+        return [], []
+    latest_ts = max(t.timestamp() for t in times)
+    cutoff = latest_ts - trend_window_days * 86_400.0
+    kept_t: list[datetime] = []
+    kept_s: list[float] = []
+    for t, s in zip(times, scores, strict=True):
+        if t.timestamp() >= cutoff - 1e-6:
+            kept_t.append(t)
+            kept_s.append(s)
+    return kept_t, kept_s
 
 
 def _compute_records_trend(
     records: Sequence[TimeSeriesRecord],
     *,
     trend_window_days: float | None = None,
-) -> LinearTrend | None:
+    daily: bool = True,
+    daily_stat: DailyStat = "mean",
+) -> tuple[LinearTrend | None, list[DailyAggregate]]:
     valid = [r for r in records if r.status == "ok" and r.score is not None]
-    if len(valid) < 2:
-        return None
+    if not valid:
+        return None, []
     times = [r.timestamp for r in valid]
     scores = [r.score for r in valid if r.score is not None]
-    return fit_linear_trend(times, scores, trend_window_days=trend_window_days)
+    if daily:
+        aggs = aggregate_by_day(times, scores, stat=daily_stat)
+        if trend_window_days is not None:
+            win_times, win_scores = _filter_raw_trend_window(times, scores, trend_window_days)
+            fit_aggs = aggregate_by_day(win_times, win_scores, stat=daily_stat)
+        else:
+            fit_aggs = aggs
+        if len(fit_aggs) < 2:
+            return None, aggs
+        trend = fit_linear_trend(
+            [a.timestamp for a in fit_aggs],
+            [a.value for a in fit_aggs],
+        )
+        return trend, aggs
+    if len(valid) < 2:
+        return None, []
+    return fit_linear_trend(times, scores, trend_window_days=trend_window_days), []
+
+
+def _print_daily_summary(aggregates: Sequence[DailyAggregate], stat: DailyStat) -> None:
+    if not any(a.count > 1 for a in aggregates):
+        return
+    print(f"\nDaily summary ({stat}):")
+    header = f"{'Date':<12} {'N':>3} {'Score':>7} {'Range':>12} {'SD':>7}"
+    print(header)
+    print("-" * len(header))
+    for agg in aggregates:
+        range_s = (
+            f"{agg.min_value:.2f}-{agg.max_value:.2f}" if agg.count > 1 else f"{agg.value:.2f}"
+        )
+        sd_s = f"{agg.std_dev:.2f}" if agg.std_dev is not None else "-"
+        print(f"{agg.day.isoformat():<12} {agg.count:>3} {agg.value:>7.2f} {range_s:>12} {sd_s:>7}")
 
 
 def _print_summary(
@@ -582,6 +680,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable linear trend line and uncertainty cone on the timeline chart",
     )
     parser.add_argument(
+        "--daily-stat",
+        choices=("mean", "median"),
+        default=None,
+        help=(
+            "Summary statistic used to aggregate multiple shots taken on the same local "
+            "calendar day for trend fitting and plotting (default: mean; cannot be combined "
+            "with --no-daily)"
+        ),
+    )
+    parser.add_argument(
+        "--no-daily",
+        action="store_true",
+        help="Disable local calendar-day aggregation and fit/plot individual photos directly",
+    )
+    parser.add_argument(
         "--max-yaw",
         type=_positive_float,
         default=None,
@@ -675,6 +788,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "--max-yaw is only supported with --mode axial "
             "(sideways mode uses intentional head turns)"
         )
+    if args.no_daily and args.daily_stat is not None:
+        parser.error("--daily-stat cannot be combined with --no-daily")
     try:
         records, calibration = process_directory(
             args.input_dir,
@@ -700,11 +815,39 @@ def main(argv: Sequence[str] | None = None) -> int:
     write_csv(records, args.output)
     _print_summary(records, calibration, straight_ref, other_ref, mode=mode)
 
+    use_daily = not args.no_daily
+    daily_stat: DailyStat = args.daily_stat if args.daily_stat is not None else "mean"
     trend: LinearTrend | None = None
-    if not args.no_trend:
-        trend = _compute_records_trend(records, trend_window_days=args.trend_window)
-        if trend is not None:
-            print(f"\n{format_trend_summary(trend)}")
+    daily_aggs: list[DailyAggregate] = []
+    if use_daily:
+        computed_trend, daily_aggs = _compute_records_trend(
+            records,
+            trend_window_days=args.trend_window,
+            daily=True,
+            daily_stat=daily_stat,
+        )
+        _print_daily_summary(daily_aggs, daily_stat)
+        if not args.no_trend:
+            trend = computed_trend
+    elif not args.no_trend:
+        trend, _ = _compute_records_trend(
+            records,
+            trend_window_days=args.trend_window,
+            daily=False,
+            daily_stat=daily_stat,
+        )
+
+    if trend is not None:
+        print(f"\n{format_trend_summary(trend)}")
+    elif not args.no_trend and use_daily:
+        valid_ok = sum(1 for r in records if r.status == "ok" and r.score is not None)
+        if valid_ok >= 2 and len(daily_aggs) < 2:
+            print(
+                "\nTrend skipped: need >=2 distinct days for daily trend "
+                "(pass --no-daily to fit individual shots)."
+            )
+        elif args.trend_window is not None and len(daily_aggs) >= 2:
+            print("\nTrend skipped: fewer than 2 distinct days within --trend-window.")
 
     print(f"\nWrote {len(records)} row(s) to {args.output}")
     if overlay_dir is not None:
@@ -718,6 +861,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         forecast_days=args.forecast_days,
         trend_window_days=args.trend_window,
         precomputed_trend=trend,
+        daily=use_daily,
+        daily_stat=daily_stat,
     ):
         print(f"Saved timeline chart to {args.plot}")
 
