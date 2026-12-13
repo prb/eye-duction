@@ -97,27 +97,43 @@ def format_clearance_text(
     *,
     threshold: float = DEFAULT_CLEARANCE_THRESHOLD,
 ) -> str:
-    """Format projected clearance date (`<= threshold` or `0.0`) and confidence interval."""
+    """Format projected clearance date (`<= threshold` or `0.0`) with stability & CI."""
     target_lbl = "0.0" if threshold <= 1e-9 else f"<={threshold:g}"
-    if forecast is None or forecast.projected_date is None:
+    if forecast is None:
+        return f"Projected {target_lbl}: N/A"
+
+    stab = forecast.stability
+    if stab.status == "leveling_off":
+        detail = f" ({stab.reason})" if stab.reason else " (leveling above target)"
+        return f"Projected {target_lbl}: N/A{detail}"
+
+    if forecast.projected_date is None:
         return f"Projected {target_lbl}: N/A"
 
     proj_str = _fmt_date(forecast.projected_date, include_year=True)
+    if stab.status == "slipping":
+        detail = stab.reason or "slipping forecast"
+        return f"Projected {target_lbl}: {proj_str} (unreliable: {detail})"
+    if stab.status == "extrapolated_far":
+        detail = stab.reason or ">2x observed recovery span"
+        return f"Projected {target_lbl}: {proj_str} (far extrapolation: {detail})"
+
     pct = round(forecast.confidence * 100)
+    prefix = "provisional, " if stab.status == "provisional" else ""
     if forecast.earliest_date is not None and forecast.latest_date is not None:
         same_year = (
             forecast.earliest_date.year == forecast.latest_date.year == forecast.projected_date.year
         )
         early_s = _fmt_date(forecast.earliest_date, include_year=not same_year)
         late_s = _fmt_date(forecast.latest_date, include_year=not same_year)
-        return f"Projected {target_lbl}: {proj_str} ({pct}% CI: {early_s} - {late_s})"
+        return f"Projected {target_lbl}: {proj_str} ({prefix}{pct}% CI: {early_s} - {late_s})"
 
     if forecast.earliest_date is not None:
         same_year = forecast.earliest_date.year == forecast.projected_date.year
         early_s = _fmt_date(forecast.earliest_date, include_year=not same_year)
-        return f"Projected {target_lbl}: {proj_str} ({pct}% CI: >= {early_s}, upper open)"
+        return f"Projected {target_lbl}: {proj_str} ({prefix}{pct}% CI: >= {early_s}, upper open)"
 
-    return f"Projected {target_lbl}: {proj_str} ({pct}% CI: unbounded)"
+    return f"Projected {target_lbl}: {proj_str} ({prefix}{pct}% CI: unbounded)"
 
 
 def format_recovery_summary(
@@ -139,8 +155,9 @@ def format_recovery_summary(
             else ""
         )
         if fit.family == "exp-decay" and fit.half_life_days is not None:
+            floor_s = f" ->~{fit.asymptote:.2f}" if fit.asymptote >= 0.05 else ""
             fit_part = (
-                f"Recovering{since_s} "
+                f"Recovering{since_s}{floor_s} "
                 f"(t1/2={fit.half_life_days:.1f}d, R^2={fit.r_squared:.2f}, n={fit.n})"
             )
         else:
@@ -342,6 +359,16 @@ def plot_timeline(
 
             if analysis.recovery is not None:
                 rec = analysis.recovery
+                if rec.asymptote >= 0.05:
+                    ax.axhline(
+                        rec.asymptote,
+                        color="#ef6c00",
+                        linestyle=":",
+                        linewidth=1.1,
+                        alpha=0.65,
+                        label=f"Fitted floor (~{rec.asymptote:.2f})",
+                        zorder=1,
+                    )
                 if analysis.clearance_threshold > 1e-9:
                     ax.axhline(
                         analysis.clearance_threshold,

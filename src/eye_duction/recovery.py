@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Literal
 
 import numpy as np
@@ -17,10 +17,20 @@ TrendModel = Literal["linear", "auto", "gp", "exp-decay", "hinge-linear"]
 RecoveryPhase = Literal["insufficient_data", "plateau", "worsening", "recovering"]
 RecoveryFamily = Literal["exp-decay", "hinge-linear"]
 RecoveryVariant = Literal["monotonic", "flat_hinge", "ramp_hinge"]
+ForecastStabilityStatus = Literal[
+    "provisional",
+    "stable",
+    "slipping",
+    "leveling_off",
+    "extrapolated_far",
+]
 
 DEFAULT_CLEARANCE_THRESHOLD = 0.2
 DEFAULT_MIN_POST_PEAK = 3
 DEFAULT_DELTA_BIC = 4.0
+DEFAULT_SLIP_THRESHOLD = 0.5
+DEFAULT_MIN_STABLE_POST_PEAK_DAYS = 5
+DEFAULT_MAX_EXTRAPOLATION_RATIO = 2.0
 
 _SECONDS_PER_DAY = 86_400.0
 _MAX_FORECAST_DAYS = 36_500.0
@@ -28,13 +38,17 @@ _MIN_HALF_LIFE_DAYS = 0.5
 _MAX_HALF_LIFE_DAYS = 365.0
 _MIN_EXP_RATE = math.log(2.0) / _MAX_HALF_LIFE_DAYS
 _MAX_EXP_RATE = math.log(2.0) / _MIN_HALF_LIFE_DAYS
+_RATE_EDGE_REL_TOL = 1e-3
 _MIN_LINEAR_DECLINE_RATE = 1e-4
 _MAX_LINEAR_DECLINE_RATE = 10.0
+_MIN_ASYMPTOTE_FLOOR = 0.05
 _SQRT3 = math.sqrt(3.0)
 _SQRT2 = math.sqrt(2.0)
 _BOOT_DRAWS = 300
 _BOOT_SEED = 20261212
 _RSS_FLOOR = 1e-12
+_HOLDOUT_POINTS = 3
+_MAX_ROLLING_CUTOFFS = 7
 
 
 def _safe_add_days(origin: datetime, days: float | None) -> datetime | None:
@@ -80,6 +94,23 @@ class LocalSlope:
 
 
 @dataclass(frozen=True)
+class ForecastStability:
+    """Diagnostics for clearance forecast reliability (asymptote, slip rate, holdout, horizon)."""
+
+    status: ForecastStabilityStatus
+    slip_rate_per_day: float | None = None
+    cutoff_count: int = 0
+    cutoff_projections: tuple[tuple[datetime, float], ...] = ()
+    held_out_all_positive: bool = False
+    reason: str = ""
+
+    @property
+    def is_reliable(self) -> bool:
+        """True when forecast is stable enough to report a bounded confidence interval."""
+        return self.status in ("stable", "provisional")
+
+
+@dataclass(frozen=True)
 class ClearanceForecast:
     """Projected date to reach a target score threshold (e.g. <= 0.2 or 0.0) with CI."""
 
@@ -91,6 +122,7 @@ class ClearanceForecast:
     earliest_date: datetime | None
     latest_days: float | None
     latest_date: datetime | None
+    stability: ForecastStability = field(default_factory=lambda: ForecastStability(status="stable"))
 
 
 @dataclass(frozen=True)
@@ -130,6 +162,7 @@ class GaussianProcessTrend:
                 peak_score=self.prior_mean.peak_score,
                 pre_slope=self.prior_mean.pre_slope,
                 decay_rate=self.prior_mean.decay_rate,
+                asymptote=self.prior_mean.asymptote,
             )
         return np.full_like(grid, self.mean_y)
 
@@ -189,7 +222,7 @@ class GaussianProcessTrend:
 
 @dataclass(frozen=True)
 class SegmentedRecoveryFit:
-    """BIC-gated segmented recovery fit (exponential decay or hinge-linear)."""
+    """BIC-gated segmented recovery fit (exponential decay with optional floor, or hinge-linear)."""
 
     family: RecoveryFamily
     variant: RecoveryVariant
@@ -208,8 +241,16 @@ class SegmentedRecoveryFit:
     residual_std: float
     bic: float
     delta_bic_vs_null: float
-    post_peak_count: int
-    _boot_params: tuple[tuple[float, float, float, float], ...] = field(repr=False, compare=False)
+    post_peak_count: int  # distinct calendar days strictly after turnaround
+    asymptote: float = 0.0  # fitted non-negative floor c for exp-decay (0.0 when decaying to zero)
+    last_day: float = 0.0
+    slip_rate_per_day: float | None = None
+    _boot_params: tuple[tuple[float, float, float, float, float], ...] = field(
+        default=(), repr=False, compare=False
+    )
+    _obs_timestamps: tuple[datetime, ...] = field(default=(), repr=False, compare=False)
+    _obs_days: tuple[float, ...] = field(default=(), repr=False, compare=False)
+    _obs_scores: tuple[float, ...] = field(default=(), repr=False, compare=False)
 
     def predict(self, day: float) -> float:
         """Evaluate the segmented recovery curve at elapsed `day` since `origin`."""
@@ -220,6 +261,7 @@ class SegmentedRecoveryFit:
             peak_score=self.peak_score,
             pre_slope=self.pre_slope,
             decay_rate=self.decay_rate,
+            asymptote=self.asymptote,
         )
 
     def derivative(self, day: float) -> float:
@@ -228,7 +270,11 @@ class SegmentedRecoveryFit:
         if dt < 0.0:
             return self.pre_slope
         if self.family == "exp-decay":
-            return -self.decay_rate * self.peak_score * math.exp(-self.decay_rate * dt)
+            return (
+                -self.decay_rate
+                * (self.peak_score - self.asymptote)
+                * math.exp(-self.decay_rate * dt)
+            )
         return -self.decay_rate
 
     def evaluate_band(
@@ -252,9 +298,10 @@ class SegmentedRecoveryFit:
             peak_score=self.peak_score,
             pre_slope=self.pre_slope,
             decay_rate=self.decay_rate,
+            asymptote=self.asymptote,
         )
         boot_curves = np.empty((len(self._boot_params), len(day_tuple)), dtype=np.float64)
-        for idx, (tp, yp, b_pre, rate) in enumerate(self._boot_params):
+        for idx, (tp, yp, b_pre, rate, asymp) in enumerate(self._boot_params):
             boot_curves[idx] = _eval_recovery_vec(
                 grid,
                 family=self.family,
@@ -262,6 +309,7 @@ class SegmentedRecoveryFit:
                 peak_score=yp,
                 pre_slope=b_pre,
                 decay_rate=rate,
+                asymptote=asymp,
             )
         q_lo = 0.5 * (1.0 - confidence)
         q_hi = 0.5 * (1.0 + confidence)
@@ -281,7 +329,7 @@ class SegmentedRecoveryFit:
         threshold: float | None = None,
         confidence: float = 0.95,
     ) -> ClearanceForecast:
-        """Project elapsed days and date to reach `threshold` with bootstrap CI."""
+        """Project elapsed days and date to reach `threshold` with stability checks and CI."""
         if not (0.0 < confidence < 1.0):
             raise ValueError("confidence must be strictly between 0 and 1")
         target = (
@@ -294,28 +342,68 @@ class SegmentedRecoveryFit:
         if self.family == "hinge-linear" and target < 0.0:
             raise ValueError("threshold must be non-negative for hinge-linear")
 
+        # 1. Incomplete recovery levelling off at or above target threshold
+        if self.family == "exp-decay" and self.asymptote >= target - 1e-9:
+            return ClearanceForecast(
+                threshold=target,
+                confidence=confidence,
+                projected_days=None,
+                projected_date=None,
+                earliest_days=None,
+                earliest_date=None,
+                latest_days=None,
+                latest_date=None,
+                stability=ForecastStability(
+                    status="leveling_off",
+                    reason=f"leveling near {self.asymptote:.2f}",
+                ),
+            )
+
         proj_days = _clearance_days(
             family=self.family,
             turnaround_day=self.turnaround_day,
             peak_score=self.peak_score,
             decay_rate=self.decay_rate,
             threshold=target,
+            asymptote=self.asymptote,
         )
         if proj_days is not None and abs(proj_days) > _MAX_FORECAST_DAYS:
             proj_days = None
         proj_date = _safe_add_days(self.origin, proj_days)
 
+        # 2. Evaluate rolling-origin slip rate, 3-point holdout bias, and horizon stability
+        stability = _assess_forecast_stability(
+            self,
+            threshold=target,
+            projected_days=proj_days,
+        )
+
+        # Withhold bounded confidence intervals when stability checks flag an unreliable forecast
+        if not stability.is_reliable:
+            return ClearanceForecast(
+                threshold=target,
+                confidence=confidence,
+                projected_days=proj_days if stability.status != "leveling_off" else None,
+                projected_date=proj_date if stability.status != "leveling_off" else None,
+                earliest_days=None,
+                earliest_date=None,
+                latest_days=None,
+                latest_date=None,
+                stability=stability,
+            )
+
         earliest_days: float | None = None
         latest_days: float | None = None
         if self._boot_params:
             draws: list[float] = []
-            for tp, yp, _b_pre, rate in self._boot_params:
+            for tp, yp, _b_pre, rate, asymp in self._boot_params:
                 cd = _clearance_days(
                     family=self.family,
                     turnaround_day=tp,
                     peak_score=yp,
                     decay_rate=rate,
                     threshold=target,
+                    asymptote=asymp,
                 )
                 if cd is None or not math.isfinite(cd) or cd > _MAX_FORECAST_DAYS:
                     draws.append(math.inf)
@@ -340,6 +428,7 @@ class SegmentedRecoveryFit:
             earliest_date=_safe_add_days(self.origin, earliest_days),
             latest_days=latest_days,
             latest_date=_safe_add_days(self.origin, latest_days),
+            stability=stability,
         )
 
 
@@ -368,6 +457,7 @@ def _prepare_series(
 ) -> (
     tuple[
         datetime,
+        list[datetime],
         NDArray[np.float64],
         NDArray[np.float64],
         list[int] | None,
@@ -395,10 +485,11 @@ def _prepare_series(
     if len(indices) < 2:
         return None
 
-    origin = timestamps[indices[0]]
+    ordered_ts = [timestamps[i] for i in indices]
+    origin = ordered_ts[0]
     origin_sec = origin.timestamp()
     xs = np.asarray(
-        [(timestamps[i].timestamp() - origin_sec) / _SECONDS_PER_DAY for i in indices],
+        [(t.timestamp() - origin_sec) / _SECONDS_PER_DAY for t in ordered_ts],
         dtype=np.float64,
     )
     ys = np.asarray([float(scores[i]) for i in indices], dtype=np.float64)
@@ -409,7 +500,7 @@ def _prepare_series(
 
     counts_out = [int(obs_counts[i]) for i in indices] if obs_counts is not None else None
     sds_out = [obs_std_devs[i] for i in indices] if obs_std_devs is not None else None
-    return origin, xs, ys, counts_out, sds_out
+    return origin, ordered_ts, xs, ys, counts_out, sds_out
 
 
 def _pooled_within_day_variance(
@@ -483,15 +574,7 @@ def fit_gp_trend(
     trend_window_days: float | None = None,
     prior_mean: SegmentedRecoveryFit | None = None,
 ) -> GaussianProcessTrend | None:
-    """Fit a Matérn-3/2 Gaussian Process smoother to chronological `(timestamps, scores)`.
-
-    Uses weakly-informative MAP Type-II likelihood optimization in pure NumPy so small-n
-    series stay smooth and never collapse to noisy interpolation. When multi-shot daily
-    counts and SDs are supplied, observation noise incorporates pooled within-day variance
-    scaled by `1 / count`. When `prior_mean` is provided (semi-parametric GP in recovering
-    phase), the GP models smooth residuals around the parametric recovery trajectory so
-    forecast extrapolation follows the healing curve instead of reverting to the mean.
-    """
+    """Fit a Matérn-3/2 Gaussian Process smoother to chronological `(timestamps, scores)`."""
     prepared = _prepare_series(
         timestamps,
         scores,
@@ -501,7 +584,7 @@ def fit_gp_trend(
     )
     if prepared is None:
         return None
-    origin, xs, ys, counts_sorted, sds_sorted = prepared
+    origin, _ordered_ts, xs, ys, counts_sorted, sds_sorted = prepared
     n = len(xs)
     mean_y = float(np.mean(ys))
     if prior_mean is not None:
@@ -512,6 +595,7 @@ def fit_gp_trend(
             peak_score=prior_mean.peak_score,
             pre_slope=prior_mean.pre_slope,
             decay_rate=prior_mean.decay_rate,
+            asymptote=prior_mean.asymptote,
         )
         centered_y = ys - prior_obs
     else:
@@ -618,9 +702,6 @@ def fit_gp_trend(
     chol = np.linalg.cholesky(k_mat)
     alpha = np.linalg.solve(chol.T, np.linalg.solve(chol, centered_y))
 
-    # Exact analytical posterior derivative f'(x_last) for Matérn-3/2 kernel:
-    # d/dx k(x, x_i) = -(3 * sf^2 / ell^2) * (x - x_i) * exp(-sqrt(3)*|x - x_i|/ell)
-    # Var[f'(x)] prior = d^2/dx dx' k(x, x')|_{x=x'} = 3 * sf^2 / ell^2
     last_day = float(xs[-1])
     diff = last_day - xs
     dk = -(3.0 * (sf**2) / (ell**2)) * diff * np.exp(-(_SQRT3 / ell) * np.abs(diff))
@@ -654,12 +735,13 @@ def _eval_recovery_scalar(
     peak_score: float,
     pre_slope: float,
     decay_rate: float,
+    asymptote: float = 0.0,
 ) -> float:
     dt = day - turnaround_day
     if dt <= 0.0:
         return peak_score + pre_slope * dt
     if family == "exp-decay":
-        return peak_score * math.exp(-decay_rate * dt)
+        return asymptote + (peak_score - asymptote) * math.exp(-decay_rate * dt)
     return peak_score - decay_rate * dt
 
 
@@ -671,12 +753,13 @@ def _eval_recovery_vec(
     peak_score: float,
     pre_slope: float,
     decay_rate: float,
+    asymptote: float = 0.0,
 ) -> NDArray[np.float64]:
     dt = days - turnaround_day
     pre_val = peak_score + pre_slope * dt
     post_dt = np.maximum(0.0, dt)
     if family == "exp-decay":
-        post_val = peak_score * np.exp(-decay_rate * post_dt)
+        post_val = asymptote + (peak_score - asymptote) * np.exp(-decay_rate * post_dt)
     else:
         post_val = peak_score - decay_rate * post_dt
     return np.where(dt <= 0.0, pre_val, post_val)
@@ -689,15 +772,18 @@ def _clearance_days(
     peak_score: float,
     decay_rate: float,
     threshold: float,
+    asymptote: float = 0.0,
 ) -> float | None:
     if decay_rate <= 1e-12:
         return None
     if peak_score <= threshold:
         return turnaround_day
     if family == "exp-decay":
-        if threshold <= 0.0 or peak_score <= 0.0:
+        if threshold <= 0.0 or peak_score <= asymptote + 1e-12 or asymptote >= threshold - 1e-12:
             return None
-        return turnaround_day + math.log(peak_score / threshold) / decay_rate
+        return turnaround_day + math.log((peak_score - asymptote) / (threshold - asymptote)) / (
+            decay_rate
+        )
     return turnaround_day + (peak_score - threshold) / decay_rate
 
 
@@ -708,42 +794,56 @@ def _solve_exp_for_rate(
     rate: float,
     *,
     allow_pre_ramp: bool,
-) -> tuple[float, float, float]:
-    """Return (peak_score, pre_slope, rss) for fixed (turnaround_day, rate) with b_pre >= 0."""
+    allow_asymptote: bool = False,
+) -> tuple[float, float, float, float]:
+    """Return (peak_score, pre_slope, asymptote, rss) for fixed `(turnaround_day, rate)`."""
     dt = xs - turnaround_day
     phi = np.where(dt <= 0.0, 1.0, np.exp(-rate * np.maximum(0.0, dt)))
+    gamma = 1.0 - phi
+    psi = np.where(dt < 0.0, dt, 0.0)
+    has_psi = allow_pre_ramp and float(np.dot(psi, psi)) > 1e-12
+    has_gamma = allow_asymptote and float(np.dot(gamma, gamma)) > 1e-12
 
-    def _fit_flat() -> tuple[float, float, float]:
+    def _fit_zero_flat() -> tuple[float, float, float, float]:
         denom = float(np.dot(phi, phi))
         if denom <= 1e-15:
-            return 0.0, 0.0, float(np.dot(ys, ys))
+            return 0.0, 0.0, 0.0, float(np.dot(ys, ys))
         yp = max(1e-6, float(np.dot(phi, ys)) / denom)
         res = ys - yp * phi
-        return yp, 0.0, float(np.dot(res, res))
+        return yp, 0.0, 0.0, float(np.dot(res, res))
 
-    if not allow_pre_ramp:
-        return _fit_flat()
+    best = _fit_zero_flat()
 
-    psi = np.where(dt < 0.0, dt, 0.0)
-    if float(np.dot(psi, psi)) <= 1e-12:
-        return _fit_flat()
+    def _try_subset(use_psi: bool, use_gamma: bool) -> None:
+        nonlocal best
+        cols = [phi]
+        if use_psi:
+            cols.append(psi)
+        if use_gamma:
+            cols.append(gamma)
+        design = np.column_stack(cols)
+        coef, *_ = np.linalg.lstsq(design, ys, rcond=None)
+        yp = float(coef[0])
+        idx = 1
+        b_pre = float(coef[idx]) if use_psi else 0.0
+        if use_psi:
+            idx += 1
+        asymp = float(coef[idx]) if use_gamma else 0.0
+        if yp <= 1e-6 or b_pre < 0.0 or asymp < 0.0 or yp <= asymp + 1e-6:
+            return
+        pred = yp * phi + b_pre * psi + asymp * gamma
+        res = ys - pred
+        rss = float(np.dot(res, res))
+        if rss < best[3]:
+            best = (yp, b_pre, asymp, rss)
 
-    a11 = float(np.dot(phi, phi))
-    a12 = float(np.dot(phi, psi))
-    a22 = float(np.dot(psi, psi))
-    b1 = float(np.dot(phi, ys))
-    b2 = float(np.dot(psi, ys))
-    det = a11 * a22 - a12 * a12
-    if det <= 1e-12:
-        return _fit_flat()
-
-    yp = (a22 * b1 - a12 * b2) / det
-    b_pre = (-a12 * b1 + a11 * b2) / det
-    if b_pre < 0.0 or yp <= 1e-6:
-        return _fit_flat()
-
-    res = ys - (yp * phi + b_pre * psi)
-    return yp, b_pre, float(np.dot(res, res))
+    if has_psi:
+        _try_subset(True, False)
+    if has_gamma:
+        _try_subset(False, True)
+    if has_psi and has_gamma:
+        _try_subset(True, True)
+    return best
 
 
 def _fit_exp_at_knot(
@@ -752,8 +852,9 @@ def _fit_exp_at_knot(
     turnaround_day: float,
     *,
     allow_pre_ramp: bool,
-) -> tuple[float, float, float, float]:
-    """Find optimal (peak_score, pre_slope, rate, rss) at fixed `turnaround_day`."""
+    allow_asymptote: bool = False,
+) -> tuple[float, float, float, float, float]:
+    """Find optimal `(peak_score, pre_slope, rate, asymptote, rss)` at fixed `turnaround_day`."""
     log_lo = math.log(_MIN_EXP_RATE)
     log_hi = math.log(_MAX_EXP_RATE)
     grid = np.linspace(log_lo, log_hi, 48)
@@ -761,8 +862,13 @@ def _fit_exp_at_knot(
     best_idx = 0
     best_rss = math.inf
     for i, log_k in enumerate(grid):
-        _, _, rss = _solve_exp_for_rate(
-            xs, ys, turnaround_day, math.exp(float(log_k)), allow_pre_ramp=allow_pre_ramp
+        _, _, _, rss = _solve_exp_for_rate(
+            xs,
+            ys,
+            turnaround_day,
+            math.exp(float(log_k)),
+            allow_pre_ramp=allow_pre_ramp,
+            allow_asymptote=allow_asymptote,
         )
         if rss < best_rss:
             best_rss = rss
@@ -774,8 +880,22 @@ def _fit_exp_at_knot(
     inv_phi = (math.sqrt(5.0) - 1.0) * 0.5
     c = hi - inv_phi * (hi - lo)
     d = lo + inv_phi * (hi - lo)
-    fc = _solve_exp_for_rate(xs, ys, turnaround_day, math.exp(c), allow_pre_ramp=allow_pre_ramp)[2]
-    fd = _solve_exp_for_rate(xs, ys, turnaround_day, math.exp(d), allow_pre_ramp=allow_pre_ramp)[2]
+    fc = _solve_exp_for_rate(
+        xs,
+        ys,
+        turnaround_day,
+        math.exp(c),
+        allow_pre_ramp=allow_pre_ramp,
+        allow_asymptote=allow_asymptote,
+    )[3]
+    fd = _solve_exp_for_rate(
+        xs,
+        ys,
+        turnaround_day,
+        math.exp(d),
+        allow_pre_ramp=allow_pre_ramp,
+        allow_asymptote=allow_asymptote,
+    )[3]
     for _ in range(28):
         if fc < fd:
             hi = d
@@ -783,22 +903,37 @@ def _fit_exp_at_knot(
             fd = fc
             c = hi - inv_phi * (hi - lo)
             fc = _solve_exp_for_rate(
-                xs, ys, turnaround_day, math.exp(c), allow_pre_ramp=allow_pre_ramp
-            )[2]
+                xs,
+                ys,
+                turnaround_day,
+                math.exp(c),
+                allow_pre_ramp=allow_pre_ramp,
+                allow_asymptote=allow_asymptote,
+            )[3]
         else:
             lo = c
             c = d
             fc = fd
             d = lo + inv_phi * (hi - lo)
             fd = _solve_exp_for_rate(
-                xs, ys, turnaround_day, math.exp(d), allow_pre_ramp=allow_pre_ramp
-            )[2]
+                xs,
+                ys,
+                turnaround_day,
+                math.exp(d),
+                allow_pre_ramp=allow_pre_ramp,
+                allow_asymptote=allow_asymptote,
+            )[3]
 
     best_rate = math.exp(0.5 * (lo + hi))
-    yp, b_pre, rss = _solve_exp_for_rate(
-        xs, ys, turnaround_day, best_rate, allow_pre_ramp=allow_pre_ramp
+    yp, b_pre, asymp, rss = _solve_exp_for_rate(
+        xs,
+        ys,
+        turnaround_day,
+        best_rate,
+        allow_pre_ramp=allow_pre_ramp,
+        allow_asymptote=allow_asymptote,
     )
-    return yp, b_pre, best_rate, rss
+    return yp, b_pre, best_rate, asymp, rss
 
 
 def _fit_hinge_linear_at_knot(
@@ -807,14 +942,16 @@ def _fit_hinge_linear_at_knot(
     turnaround_day: float,
     *,
     allow_pre_ramp: bool,
-) -> tuple[float, float, float, float]:
-    """Find optimal (peak_score, pre_slope, decline_rate, rss) with b_pre >= 0, r > 0."""
+    allow_asymptote: bool = False,
+) -> tuple[float, float, float, float, float]:
+    """Find optimal `(peak_score, pre_slope, decline_rate, 0.0, rss)` with b_pre >= 0, r > 0."""
+    del allow_asymptote
     dt = xs - turnaround_day
-    post = -np.maximum(0.0, dt)  # coefficient of positive decline rate r
+    post = -np.maximum(0.0, dt)
     pre = np.where(dt < 0.0, dt, 0.0)
     ones = np.ones_like(xs)
 
-    def _fit_no_ramp() -> tuple[float, float, float, float]:
+    def _fit_no_ramp() -> tuple[float, float, float, float, float]:
         design = np.column_stack((ones, post))
         coef, *_ = np.linalg.lstsq(design, ys, rcond=None)
         yp = float(coef[0])
@@ -822,7 +959,7 @@ def _fit_hinge_linear_at_knot(
         if r != float(coef[1]):
             yp = float(np.mean(ys - r * post))
         res = ys - (yp + r * post)
-        return yp, 0.0, r, float(np.dot(res, res))
+        return yp, 0.0, r, 0.0, float(np.dot(res, res))
 
     if not allow_pre_ramp or float(np.dot(pre, pre)) <= 1e-12:
         return _fit_no_ramp()
@@ -836,7 +973,6 @@ def _fit_hinge_linear_at_knot(
         return _fit_no_ramp()
     if r < _MIN_LINEAR_DECLINE_RATE or r > _MAX_LINEAR_DECLINE_RATE:
         r = min(_MAX_LINEAR_DECLINE_RATE, max(_MIN_LINEAR_DECLINE_RATE, r))
-        # Refit (yp, b_pre) with fixed r
         adj_y = ys - r * post
         d2 = np.column_stack((ones, pre))
         c2, *_ = np.linalg.lstsq(d2, adj_y, rcond=None)
@@ -845,7 +981,7 @@ def _fit_hinge_linear_at_knot(
         yp = float(c2[0])
         b_pre = float(c2[1])
     res = ys - (yp + b_pre * pre + r * post)
-    return yp, b_pre, r, float(np.dot(res, res))
+    return yp, b_pre, r, 0.0, float(np.dot(res, res))
 
 
 def _ols_slope(xs: NDArray[np.float64], ys: NDArray[np.float64]) -> float:
@@ -861,7 +997,7 @@ def _null_models_rss_bic(
     xs: NDArray[np.float64],
     ys: NDArray[np.float64],
 ) -> tuple[float, float | None, float, float, float | None, float | None]:
-    """Return (rss_plateau, bic_plateau, slope_lin, rss_lin, bic_lin, bic_nondec_lin)."""
+    """Return `(rss_plateau, bic_plateau, slope_lin, rss_lin, bic_lin, bic_nondec_lin)`."""
     n = len(xs)
     mean_y = float(np.mean(ys))
     rss_plateau = float(np.sum((ys - mean_y) ** 2))
@@ -872,7 +1008,6 @@ def _null_models_rss_bic(
     rss_lin = float(np.sum((ys - (intercept + slope * xs)) ** 2))
     bic_lin = _bic(rss_lin, n, k_params=3)
 
-    # Non-recovering linear null constrains slope >= 0
     bic_nondec = bic_lin if slope >= 0.0 else _bic(rss_plateau, n, k_params=3)
     return rss_plateau, bic_plateau, slope, rss_lin, bic_lin, bic_nondec
 
@@ -887,8 +1022,9 @@ def _bootstrap_recovery(
     peak_score: float,
     pre_slope: float,
     decay_rate: float,
+    asymptote: float,
     k_structural: int,
-) -> tuple[tuple[float, float, float, float], ...]:
+) -> tuple[tuple[float, float, float, float, float], ...]:
     """Run deterministic residual bootstrap around the fitted recovery curve."""
     n = len(xs)
     y_hat = _eval_recovery_vec(
@@ -898,6 +1034,7 @@ def _bootstrap_recovery(
         peak_score=peak_score,
         pre_slope=pre_slope,
         decay_rate=decay_rate,
+        asymptote=asymptote,
     )
     residuals = ys - y_hat
     residuals = residuals - float(np.mean(residuals))
@@ -905,32 +1042,32 @@ def _bootstrap_recovery(
     scaled_res = residuals * scale
 
     if float(np.max(np.abs(scaled_res))) <= 1e-10:
-        return ((turnaround_day, peak_score, pre_slope, decay_rate),) * 20
+        return ((turnaround_day, peak_score, pre_slope, decay_rate, asymptote),) * 20
 
     rng = np.random.default_rng(_BOOT_SEED)
     allow_ramp = variant == "ramp_hinge"
-    draws: list[tuple[float, float, float, float]] = []
+    allow_asymp = family == "exp-decay" and asymptote > 0.0
+    draws: list[tuple[float, float, float, float, float]] = []
 
-    if family == "exp-decay":
+    if family == "exp-decay" and not allow_asymp:
         log_grid = np.linspace(math.log(_MIN_EXP_RATE), math.log(_MAX_EXP_RATE), 56)
         rates = np.exp(log_grid)
         dt = xs - turnaround_day
         post_dt = np.maximum(0.0, dt)
-        # phi_mat: (G, n)
         phi_mat = np.where(dt[None, :] <= 0.0, 1.0, np.exp(-rates[:, None] * post_dt[None, :]))
         psi = np.where(dt < 0.0, dt, 0.0)
         has_psi = allow_ramp and float(np.dot(psi, psi)) > 1e-12
 
-        phi_phi = np.sum(phi_mat * phi_mat, axis=1)  # (G,)
+        phi_phi = np.sum(phi_mat * phi_mat, axis=1)
         if has_psi:
-            phi_psi = phi_mat @ psi  # (G,)
+            phi_psi = phi_mat @ psi
             psi_psi = float(np.dot(psi, psi))
             det = phi_phi * psi_psi - phi_psi * phi_psi
 
         for _ in range(_BOOT_DRAWS):
             idx = rng.integers(0, n, size=n)
             y_b = np.maximum(1e-4, y_hat + scaled_res[idx])
-            b1 = phi_mat @ y_b  # (G,)
+            b1 = phi_mat @ y_b
             yp_flat = np.maximum(1e-6, b1 / np.maximum(phi_phi, 1e-15))
             res_flat = y_b[None, :] - yp_flat[:, None] * phi_mat
             rss_flat = np.sum(res_flat * res_flat, axis=1)
@@ -959,59 +1096,109 @@ def _bootstrap_recovery(
                     float(yp_all[best_g]),
                     float(bp_all[best_g]),
                     float(rates[best_g]),
+                    0.0,
                 )
             )
+    elif family == "exp-decay":
+        log_grid = np.linspace(math.log(_MIN_EXP_RATE), math.log(_MAX_EXP_RATE), 32)
+        rates = np.exp(log_grid)
+        for _ in range(_BOOT_DRAWS):
+            idx = rng.integers(0, n, size=n)
+            y_b = np.maximum(1e-4, y_hat + scaled_res[idx])
+            best_b = (peak_score, pre_slope, decay_rate, asymptote, math.inf)
+            for rate_val in rates:
+                yp_b, bp_b, as_b, rss_b = _solve_exp_for_rate(
+                    xs,
+                    y_b,
+                    turnaround_day,
+                    float(rate_val),
+                    allow_pre_ramp=allow_ramp,
+                    allow_asymptote=True,
+                )
+                if rss_b < best_b[4]:
+                    best_b = (yp_b, bp_b, float(rate_val), as_b, rss_b)
+            draws.append((turnaround_day, best_b[0], best_b[1], best_b[2], best_b[3]))
     else:
         for _ in range(_BOOT_DRAWS):
             idx = rng.integers(0, n, size=n)
             y_b = y_hat + scaled_res[idx]
-            yp_b, bp_b, r_b, _ = _fit_hinge_linear_at_knot(
+            yp_b, bp_b, r_b, _, _ = _fit_hinge_linear_at_knot(
                 xs, y_b, turnaround_day, allow_pre_ramp=allow_ramp
             )
-            draws.append((turnaround_day, yp_b, bp_b, r_b))
+            draws.append((turnaround_day, yp_b, bp_b, r_b, 0.0))
 
     return tuple(draws)
+
+
+def _is_rate_interior(family: RecoveryFamily, rate: float) -> bool:
+    """Return True when `rate` sits strictly inside the search bounds (not pinned at an edge)."""
+    if family == "exp-decay":
+        return (
+            _MIN_EXP_RATE * (1.0 + _RATE_EDGE_REL_TOL)
+            < rate
+            < _MAX_EXP_RATE * (1.0 - _RATE_EDGE_REL_TOL)
+        )
+    return (
+        _MIN_LINEAR_DECLINE_RATE * (1.0 + _RATE_EDGE_REL_TOL)
+        < rate
+        < _MAX_LINEAR_DECLINE_RATE * (1.0 - _RATE_EDGE_REL_TOL)
+    )
+
+
+def _distinct_post_peak_days(
+    ordered_dates: Sequence[date],
+    knot_idx: int,
+) -> int:
+    knot_date = ordered_dates[knot_idx]
+    return len({d for d in ordered_dates[knot_idx + 1 :] if d > knot_date})
+
+
+def _distinct_post_peak_days_below_peak(
+    ordered_dates: Sequence[date],
+    ys: NDArray[np.float64],
+    knot_idx: int,
+    margin: float,
+) -> int:
+    knot_date = ordered_dates[knot_idx]
+    knot_vals = [float(ys[j]) for j in range(len(ordered_dates)) if ordered_dates[j] == knot_date]
+    obs_knot_level = sum(knot_vals) / len(knot_vals)
+    day_means: dict[date, list[float]] = {}
+    for j in range(knot_idx + 1, len(ordered_dates)):
+        d = ordered_dates[j]
+        if d > knot_date:
+            day_means.setdefault(d, []).append(float(ys[j]))
+    return sum(
+        1 for vals in day_means.values() if (sum(vals) / len(vals)) <= obs_knot_level - margin
+    )
 
 
 @dataclass(frozen=True)
 class _CandidateFit:
     variant: RecoveryVariant
     turnaround_day: float
+    turnaround_idx: int
     peak_score: float
     pre_slope: float
     decay_rate: float
+    asymptote: float
     rss: float
     k_params: int
     bic: float
-    post_peak_count: int
+    post_peak_days: int
 
 
-def fit_segmented_recovery(
-    timestamps: Sequence[datetime],
-    scores: Sequence[float],
+def _select_recovery_candidate(
+    ordered_ts: Sequence[datetime],
+    xs: NDArray[np.float64],
+    ys: NDArray[np.float64],
     *,
-    family: RecoveryFamily = "exp-decay",
-    min_post_peak: int = DEFAULT_MIN_POST_PEAK,
-    delta_bic: float = DEFAULT_DELTA_BIC,
-    trend_window_days: float | None = None,
-) -> tuple[RecoveryPhase, SegmentedRecoveryFit | None, dict[str, float]]:
-    """Run BIC-gated recovery regime detection and segmented recovery fitting.
-
-    Returns `(phase, fit_or_none, bic_scores)`. Only returns a `SegmentedRecoveryFit`
-    (and `phase == "recovering"`) when a multi-day downslope clears both BIC dominance
-    over the non-recovering null and minimum post-peak/drop guardrails.
-    """
-    if min_post_peak < 2:
-        raise ValueError("min_post_peak must be >= 2")
-    if delta_bic < 0.0:
-        raise ValueError("delta_bic must be non-negative")
-
-    prepared = _prepare_series(timestamps, scores, trend_window_days=trend_window_days)
-    if prepared is None:
-        return "insufficient_data", None, {}
-    origin, xs, ys, _, _ = prepared
+    family: RecoveryFamily,
+    min_post_peak: int,
+    delta_bic: float,
+) -> tuple[RecoveryPhase, _CandidateFit | None, dict[str, float], float, float]:
+    """Core BIC candidate search (no bootstrap or backtest); used by main fit and backtesting."""
     n = len(xs)
-
+    ordered_dates = [t.date() for t in ordered_ts]
     rss_plateau, bic_plateau, lin_slope, _rss_lin, bic_lin, bic_nondec = _null_models_rss_bic(
         xs, ys
     )
@@ -1022,17 +1209,25 @@ def fit_segmented_recovery(
         bic_scores["linear"] = bic_lin
 
     if bic_plateau is None:
-        return "insufficient_data", None, bic_scores
+        return "insufficient_data", None, bic_scores, rss_plateau, 0.0
 
     null_candidates = [v for v in (bic_plateau, bic_nondec) if v is not None]
     best_null_bic = min(null_candidates)
 
     candidates: list[_CandidateFit] = []
     fit_fn = _fit_exp_at_knot if family == "exp-decay" else _fit_hinge_linear_at_knot
+    min_post_span = float(min_post_peak - 1) - 1e-6
 
     # 1. Monotonic recovery from day 0 (handles tracking that started after the peak)
-    if n >= max(5, min_post_peak + 1):
-        yp0, _, rate0, rss0 = fit_fn(xs, ys, 0.0, allow_pre_ramp=False)
+    distinct_total = len(set(ordered_dates))
+    post_from_start = _distinct_post_peak_days(ordered_dates, 0)
+    if (
+        n >= max(5, min_post_peak + 1)
+        and distinct_total >= max(5, min_post_peak + 1)
+        and post_from_start >= min_post_peak
+        and float(xs[-1] - xs[0]) >= min_post_span
+    ):
+        yp0, _, rate0, _, rss0 = fit_fn(xs, ys, 0.0, allow_pre_ramp=False, allow_asymptote=False)
         bic0 = _bic(rss0, n, k_params=3)
         if bic0 is not None:
             bic_scores[f"{family}_monotonic"] = bic0
@@ -1040,65 +1235,159 @@ def fit_segmented_recovery(
                 _CandidateFit(
                     variant="monotonic",
                     turnaround_day=0.0,
+                    turnaround_idx=0,
                     peak_score=yp0,
                     pre_slope=0.0,
                     decay_rate=rate0,
+                    asymptote=0.0,
                     rss=rss0,
                     k_params=3,
                     bic=bic0,
-                    post_peak_count=n - 1,
+                    post_peak_days=post_from_start,
                 )
             )
+        if family == "exp-decay":
+            yp0f, _, rate0f, as0f, rss0f = _fit_exp_at_knot(
+                xs, ys, 0.0, allow_pre_ramp=False, allow_asymptote=True
+            )
+            bic0f = _bic(rss0f, n, k_params=4)
+            if bic0f is not None and as0f >= _MIN_ASYMPTOTE_FLOOR:
+                bic_scores[f"{family}_monotonic_floor"] = bic0f
+                candidates.append(
+                    _CandidateFit(
+                        variant="monotonic",
+                        turnaround_day=0.0,
+                        turnaround_idx=0,
+                        peak_score=yp0f,
+                        pre_slope=0.0,
+                        decay_rate=rate0f,
+                        asymptote=as0f,
+                        rss=rss0f,
+                        k_params=4,
+                        bic=bic0f,
+                        post_peak_days=post_from_start,
+                    )
+                )
 
-    # 2. Hinge candidates at interior observed knots with >= min_post_peak strictly later points
+    # 2. Hinge candidates at interior knots with >= min_post_peak distinct post-peak calendar days
     best_flat: _CandidateFit | None = None
     best_ramp: _CandidateFit | None = None
+    best_flat_floor: _CandidateFit | None = None
+    best_ramp_floor: _CandidateFit | None = None
+
     for idx in range(1, n - min_post_peak):
         tp = float(xs[idx])
-        post_mask = xs > tp + 1e-9
-        post_count = int(np.sum(post_mask))
-        if post_count < min_post_peak:
+        post_days = _distinct_post_peak_days(ordered_dates, idx)
+        if post_days < min_post_peak or float(xs[-1] - tp) < min_post_span:
             continue
 
-        # Flat-then-decay (K = 4: tp, yp, rate, sigma^2)
-        yp_f, _, rate_f, rss_f = fit_fn(xs, ys, tp, allow_pre_ramp=False)
+        # Flat-then-decay (K = 4)
+        yp_f, _, rate_f, _, rss_f = fit_fn(xs, ys, tp, allow_pre_ramp=False, allow_asymptote=False)
         bic_f = _bic(rss_f, n, k_params=4)
         if bic_f is not None and (best_flat is None or bic_f < best_flat.bic):
             best_flat = _CandidateFit(
                 variant="flat_hinge",
                 turnaround_day=tp,
+                turnaround_idx=idx,
                 peak_score=yp_f,
                 pre_slope=0.0,
                 decay_rate=rate_f,
+                asymptote=0.0,
                 rss=rss_f,
                 k_params=4,
                 bic=bic_f,
-                post_peak_count=post_count,
+                post_peak_days=post_days,
             )
 
-        # Ramp-then-decay (K = 5: tp, yp, b_pre, rate, sigma^2)
-        if idx >= 1:
-            yp_r, bp_r, rate_r, rss_r = fit_fn(xs, ys, tp, allow_pre_ramp=True)
-            bic_r = _bic(rss_r, n, k_params=5)
-            if bic_r is not None and (best_ramp is None or bic_r < best_ramp.bic):
-                best_ramp = _CandidateFit(
-                    variant="ramp_hinge",
+        # Ramp-then-decay (K = 5)
+        yp_r, bp_r, rate_r, _, rss_r = fit_fn(
+            xs, ys, tp, allow_pre_ramp=True, allow_asymptote=False
+        )
+        bic_r = _bic(rss_r, n, k_params=5)
+        if bic_r is not None and (best_ramp is None or bic_r < best_ramp.bic):
+            best_ramp = _CandidateFit(
+                variant="ramp_hinge",
+                turnaround_day=tp,
+                turnaround_idx=idx,
+                peak_score=yp_r,
+                pre_slope=bp_r,
+                decay_rate=rate_r,
+                asymptote=0.0,
+                rss=rss_r,
+                k_params=5,
+                bic=bic_r,
+                post_peak_days=post_days,
+            )
+
+        # Floor-asymptote candidates for exp-decay (capture incomplete recovery levelling off > 0)
+        if family == "exp-decay":
+            yp_ff, _, rate_ff, as_ff, rss_ff = _fit_exp_at_knot(
+                xs, ys, tp, allow_pre_ramp=False, allow_asymptote=True
+            )
+            bic_ff = _bic(rss_ff, n, k_params=5)
+            if (
+                bic_ff is not None
+                and as_ff >= _MIN_ASYMPTOTE_FLOOR
+                and (best_flat_floor is None or bic_ff < best_flat_floor.bic)
+            ):
+                best_flat_floor = _CandidateFit(
+                    variant="flat_hinge",
                     turnaround_day=tp,
-                    peak_score=yp_r,
-                    pre_slope=bp_r,
-                    decay_rate=rate_r,
-                    rss=rss_r,
+                    turnaround_idx=idx,
+                    peak_score=yp_ff,
+                    pre_slope=0.0,
+                    decay_rate=rate_ff,
+                    asymptote=as_ff,
+                    rss=rss_ff,
                     k_params=5,
-                    bic=bic_r,
-                    post_peak_count=post_count,
+                    bic=bic_ff,
+                    post_peak_days=post_days,
                 )
 
-    if best_flat is not None:
-        bic_scores[f"{family}_flat_hinge"] = best_flat.bic
-        candidates.append(best_flat)
-    if best_ramp is not None:
-        bic_scores[f"{family}_ramp_hinge"] = best_ramp.bic
-        candidates.append(best_ramp)
+            yp_rf, bp_rf, rate_rf, as_rf, rss_rf = _fit_exp_at_knot(
+                xs, ys, tp, allow_pre_ramp=True, allow_asymptote=True
+            )
+            bic_rf = _bic(rss_rf, n, k_params=6)
+            if (
+                bic_rf is not None
+                and as_rf >= _MIN_ASYMPTOTE_FLOOR
+                and (best_ramp_floor is None or bic_rf < best_ramp_floor.bic)
+            ):
+                best_ramp_floor = _CandidateFit(
+                    variant="ramp_hinge",
+                    turnaround_day=tp,
+                    turnaround_idx=idx,
+                    peak_score=yp_rf,
+                    pre_slope=bp_rf,
+                    decay_rate=rate_rf,
+                    asymptote=as_rf,
+                    rss=rss_rf,
+                    k_params=6,
+                    bic=bic_rf,
+                    post_peak_days=post_days,
+                )
+
+    for label, best_cand in (
+        (f"{family}_flat_hinge", best_flat),
+        (f"{family}_ramp_hinge", best_ramp),
+        (f"{family}_flat_hinge_floor", best_flat_floor),
+        (f"{family}_ramp_hinge_floor", best_ramp_floor),
+    ):
+        if best_cand is not None:
+            bic_scores[label] = best_cand.bic
+            candidates.append(best_cand)
+
+    # First check whether the overall lowest-BIC candidate is pinned at a rate boundary
+    # (e.g. a step change hitting half-life = 0.5d): if so, do not fall back to a much worse
+    # smooth curve that misrepresents a discontinuity as gradual recovery.
+    if candidates:
+        overall_best = min(candidates, key=lambda c: c.bic)
+        if (best_null_bic - overall_best.bic) >= delta_bic and not _is_rate_interior(
+            family, overall_best.decay_rate
+        ):
+            if bic_lin is not None and (bic_plateau - bic_lin) >= delta_bic and lin_slope > 0.0:
+                return "worsening", None, bic_scores, rss_plateau, best_null_bic
+            return "plateau", None, bic_scores, rss_plateau, best_null_bic
 
     # Filter candidates through statistical guardrails
     valid_candidates: list[_CandidateFit] = []
@@ -1106,20 +1395,13 @@ def fit_segmented_recovery(
         delta_vs_null = best_null_bic - cand.bic
         if delta_vs_null < delta_bic:
             continue
-        # For exp-decay, check plausible half-life bounds strictly inside search box
-        if family == "exp-decay":
-            half_life = math.log(2.0) / cand.decay_rate
-            if half_life < _MIN_HALF_LIFE_DAYS or half_life > _MAX_HALF_LIFE_DAYS - 1e-6:
-                continue
-        elif cand.decay_rate <= _MIN_LINEAR_DECLINE_RATE + 1e-9:
+        if not _is_rate_interior(family, cand.decay_rate):
             continue
 
-        # Post-peak observed slope must be strictly negative
         post_mask = xs >= cand.turnaround_day - 1e-9
         if _ols_slope(xs[post_mask], ys[post_mask]) >= 0.0:
             continue
 
-        # Fitted drop from peak to latest observation must be meaningful relative to residual noise
         df = max(1, n - (cand.k_params - 1))
         sigma_hat = math.sqrt(max(0.0, cand.rss) / df)
         y_end_hat = _eval_recovery_scalar(
@@ -1129,19 +1411,256 @@ def fit_segmented_recovery(
             peak_score=cand.peak_score,
             pre_slope=cand.pre_slope,
             decay_rate=cand.decay_rate,
+            asymptote=cand.asymptote,
         )
         drop = cand.peak_score - y_end_hat
         if drop < max(0.20, 1.5 * sigma_hat):
+            continue
+
+        # Require at least 2 distinct post-peak calendar days meaningfully below the observed
+        # turnaround-day level so a single afternoon of shots cannot fake a multi-day decline.
+        if (
+            _distinct_post_peak_days_below_peak(
+                ordered_dates, ys, cand.turnaround_idx, max(0.10, 0.5 * sigma_hat)
+            )
+            < 2
+        ):
             continue
 
         valid_candidates.append(cand)
 
     if not valid_candidates:
         if bic_lin is not None and (bic_plateau - bic_lin) >= delta_bic and lin_slope > 0.0:
-            return "worsening", None, bic_scores
-        return "plateau", None, bic_scores
+            return "worsening", None, bic_scores, rss_plateau, best_null_bic
+        return "plateau", None, bic_scores, rss_plateau, best_null_bic
 
     winner = min(valid_candidates, key=lambda c: c.bic)
+    return "recovering", winner, bic_scores, rss_plateau, best_null_bic
+
+
+def _compute_rolling_backtest(
+    ordered_ts: Sequence[datetime],
+    xs: NDArray[np.float64],
+    ys: NDArray[np.float64],
+    *,
+    family: RecoveryFamily,
+    turnaround_day: float,
+    threshold: float,
+    min_post_peak: int = DEFAULT_MIN_POST_PEAK,
+    delta_bic: float = DEFAULT_DELTA_BIC,
+) -> tuple[float | None, tuple[tuple[datetime, float], ...], bool]:
+    """Run rolling-origin cutoffs and a 3-point holdout bias check on the active recovery fit.
+
+    Returns `(slip_rate_per_day, cutoff_projections, held_out_all_positive)`.
+    """
+    n = len(xs)
+    origin_ts = ordered_ts[0]
+    distinct_days = sorted({t.date() for t in ordered_ts})
+    post_days = [
+        d
+        for d in distinct_days
+        if any(
+            t.date() == d and float(x) > turnaround_day + 1e-9
+            for t, x in zip(ordered_ts, xs, strict=True)
+        )
+    ]
+    if len(post_days) < DEFAULT_MIN_STABLE_POST_PEAK_DAYS:
+        return None, (), False
+
+    # Rolling cutoffs over up to the last _MAX_ROLLING_CUTOFFS distinct post-peak days
+    max_cutoffs = min(_MAX_ROLLING_CUTOFFS, len(post_days) - min_post_peak + 1)
+    target_days = post_days[-max_cutoffs:]
+    cutoff_xs: list[float] = []
+    cutoff_projs: list[float] = []
+    cutoff_pairs: list[tuple[datetime, float]] = []
+
+    for cut_date in target_days:
+        cut_end = max(i for i, t in enumerate(ordered_ts) if t.date() <= cut_date) + 1
+        sub_ts = ordered_ts[:cut_end]
+        sub_xs = xs[:cut_end]
+        sub_ys = ys[:cut_end]
+        phase_sub, cand_sub, _, _, _ = _select_recovery_candidate(
+            sub_ts,
+            sub_xs,
+            sub_ys,
+            family=family,
+            min_post_peak=min_post_peak,
+            delta_bic=delta_bic,
+        )
+        if phase_sub != "recovering" or cand_sub is None:
+            continue
+        cd = _clearance_days(
+            family=family,
+            turnaround_day=cand_sub.turnaround_day,
+            peak_score=cand_sub.peak_score,
+            decay_rate=cand_sub.decay_rate,
+            threshold=threshold,
+            asymptote=cand_sub.asymptote,
+        )
+        if cd is not None and math.isfinite(cd) and abs(cd) <= _MAX_FORECAST_DAYS:
+            c_day = float(sub_xs[-1])
+            cutoff_xs.append(c_day)
+            cutoff_projs.append(cd)
+            c_dt = _safe_add_days(origin_ts, c_day) or sub_ts[-1]
+            cutoff_pairs.append((c_dt, cd))
+
+    slip_rate: float | None = None
+    if len(cutoff_xs) >= 3:
+        slip_rate = _ols_slope(
+            np.asarray(cutoff_xs, dtype=np.float64),
+            np.asarray(cutoff_projs, dtype=np.float64),
+        )
+
+    # Held-out residual sign check: refit without the last _HOLDOUT_POINTS distinct days
+    held_out_all_positive = False
+    if len(post_days) >= min_post_peak + _HOLDOUT_POINTS:
+        holdout_cutoff_date = post_days[-(_HOLDOUT_POINTS + 1)]
+        train_end = max(i for i, t in enumerate(ordered_ts) if t.date() <= holdout_cutoff_date) + 1
+        if 2 <= train_end <= n - _HOLDOUT_POINTS:
+            phase_h, cand_h, _, _, _ = _select_recovery_candidate(
+                ordered_ts[:train_end],
+                xs[:train_end],
+                ys[:train_end],
+                family=family,
+                min_post_peak=min_post_peak,
+                delta_bic=delta_bic,
+            )
+            if phase_h == "recovering" and cand_h is not None:
+                test_xs = xs[train_end:]
+                test_ys = ys[train_end:]
+                preds = _eval_recovery_vec(
+                    test_xs,
+                    family=family,
+                    turnaround_day=cand_h.turnaround_day,
+                    peak_score=cand_h.peak_score,
+                    pre_slope=cand_h.pre_slope,
+                    decay_rate=cand_h.decay_rate,
+                    asymptote=cand_h.asymptote,
+                )
+                residuals = test_ys - preds
+                df_h = max(1, train_end - (cand_h.k_params - 1))
+                sigma_h = math.sqrt(max(0.0, cand_h.rss) / df_h)
+                if bool(np.all(residuals > 0.02)) and float(np.mean(residuals)) >= max(
+                    0.12, 0.85 * sigma_h
+                ):
+                    held_out_all_positive = True
+
+    return slip_rate, tuple(cutoff_pairs), held_out_all_positive
+
+
+def _assess_forecast_stability(
+    fit: SegmentedRecoveryFit,
+    *,
+    threshold: float,
+    projected_days: float | None,
+) -> ForecastStability:
+    """Classify clearance forecast reliability from asymptote, post-peak span, slip, and horizon."""
+    if fit.family == "exp-decay" and fit.asymptote >= threshold - 1e-9:
+        return ForecastStability(
+            status="leveling_off",
+            reason=f"leveling near {fit.asymptote:.2f}",
+        )
+
+    if fit.post_peak_count < DEFAULT_MIN_STABLE_POST_PEAK_DAYS:
+        return ForecastStability(
+            status="provisional",
+            reason=f"only {fit.post_peak_count} post-turnaround days",
+        )
+
+    slip_rate: float | None = fit.slip_rate_per_day
+    cutoff_pairs: tuple[tuple[datetime, float], ...] = ()
+    held_out_all_pos = False
+    if fit._obs_timestamps and len(fit._obs_days) == len(fit._obs_scores):
+        slip_rate, cutoff_pairs, held_out_all_pos = _compute_rolling_backtest(
+            fit._obs_timestamps,
+            np.asarray(fit._obs_days, dtype=np.float64),
+            np.asarray(fit._obs_scores, dtype=np.float64),
+            family=fit.family,
+            turnaround_day=fit.turnaround_day,
+            threshold=threshold,
+        )
+
+    if slip_rate is not None and slip_rate >= DEFAULT_SLIP_THRESHOLD:
+        return ForecastStability(
+            status="slipping",
+            slip_rate_per_day=slip_rate,
+            cutoff_count=len(cutoff_pairs),
+            cutoff_projections=cutoff_pairs,
+            held_out_all_positive=held_out_all_pos,
+            reason=f"slipping {slip_rate:+.1f}d/d",
+        )
+
+    if held_out_all_pos:
+        return ForecastStability(
+            status="slipping",
+            slip_rate_per_day=slip_rate,
+            cutoff_count=len(cutoff_pairs),
+            cutoff_projections=cutoff_pairs,
+            held_out_all_positive=True,
+            reason="recent points above forecast",
+        )
+
+    post_span = max(1.0, fit.last_day - fit.turnaround_day)
+    if (
+        projected_days is not None
+        and (projected_days - fit.last_day) > DEFAULT_MAX_EXTRAPOLATION_RATIO * post_span
+    ):
+        return ForecastStability(
+            status="extrapolated_far",
+            slip_rate_per_day=slip_rate,
+            cutoff_count=len(cutoff_pairs),
+            cutoff_projections=cutoff_pairs,
+            held_out_all_positive=False,
+            reason=">2x observed recovery span",
+        )
+
+    return ForecastStability(
+        status="stable",
+        slip_rate_per_day=slip_rate,
+        cutoff_count=len(cutoff_pairs),
+        cutoff_projections=cutoff_pairs,
+        held_out_all_positive=False,
+    )
+
+
+def fit_segmented_recovery(
+    timestamps: Sequence[datetime],
+    scores: Sequence[float],
+    *,
+    family: RecoveryFamily = "exp-decay",
+    min_post_peak: int = DEFAULT_MIN_POST_PEAK,
+    delta_bic: float = DEFAULT_DELTA_BIC,
+    trend_window_days: float | None = None,
+    clearance_threshold: float = DEFAULT_CLEARANCE_THRESHOLD,
+) -> tuple[RecoveryPhase, SegmentedRecoveryFit | None, dict[str, float]]:
+    """Run BIC-gated recovery regime detection and segmented recovery fitting.
+
+    Returns `(phase, fit_or_none, bic_scores)`. Only returns a `SegmentedRecoveryFit`
+    (and `phase == "recovering"`) when a multi-day downslope clears BIC dominance,
+    distinct post-peak calendar days, interior rate bounds, and meaningful drop guardrails.
+    """
+    if min_post_peak < 2:
+        raise ValueError("min_post_peak must be >= 2")
+    if delta_bic < 0.0:
+        raise ValueError("delta_bic must be non-negative")
+
+    prepared = _prepare_series(timestamps, scores, trend_window_days=trend_window_days)
+    if prepared is None:
+        return "insufficient_data", None, {}
+    origin, ordered_ts, xs, ys, _, _ = prepared
+    n = len(xs)
+
+    phase, winner, bic_scores, rss_plateau, best_null_bic = _select_recovery_candidate(
+        ordered_ts,
+        xs,
+        ys,
+        family=family,
+        min_post_peak=min_post_peak,
+        delta_bic=delta_bic,
+    )
+    if phase != "recovering" or winner is None:
+        return phase, None, bic_scores
+
     df_win = max(1, n - (winner.k_params - 1))
     res_std = math.sqrt(max(0.0, winner.rss) / df_win)
     r_squared = (
@@ -1159,6 +1678,7 @@ def fit_segmented_recovery(
         peak_score=winner.peak_score,
         pre_slope=winner.pre_slope,
         decay_rate=winner.decay_rate,
+        asymptote=winner.asymptote,
         k_structural=winner.k_params - 1,
     )
 
@@ -1169,8 +1689,10 @@ def fit_segmented_recovery(
         if boot_params:
             hl_draws = np.asarray(
                 [
-                    math.log(2.0) / rate if rate > _MIN_EXP_RATE + 1e-9 else math.inf
-                    for _, _, _, rate in boot_params
+                    math.log(2.0) / rate
+                    if rate > _MIN_EXP_RATE * (1.0 + _RATE_EDGE_REL_TOL)
+                    else math.inf
+                    for _, _, _, rate, _ in boot_params
                 ],
                 dtype=np.float64,
             )
@@ -1180,6 +1702,22 @@ def fit_segmented_recovery(
                 hl_lo if math.isfinite(hl_lo) else None,
                 hl_hi if math.isfinite(hl_hi) else None,
             )
+
+    target = 0.0 if family == "hinge-linear" else clearance_threshold
+    slip_rate: float | None = None
+    if winner.post_peak_days >= DEFAULT_MIN_STABLE_POST_PEAK_DAYS and (
+        family == "hinge-linear" or winner.asymptote < target - 1e-9
+    ):
+        slip_rate, _, _ = _compute_rolling_backtest(
+            ordered_ts,
+            xs,
+            ys,
+            family=family,
+            turnaround_day=winner.turnaround_day,
+            threshold=target,
+            min_post_peak=min_post_peak,
+            delta_bic=delta_bic,
+        )
 
     turnaround_date = _safe_add_days(origin, winner.turnaround_day) or origin
     fit = SegmentedRecoveryFit(
@@ -1198,8 +1736,14 @@ def fit_segmented_recovery(
         residual_std=res_std,
         bic=winner.bic,
         delta_bic_vs_null=best_null_bic - winner.bic,
-        post_peak_count=winner.post_peak_count,
+        post_peak_count=winner.post_peak_days,
+        asymptote=winner.asymptote,
+        last_day=float(xs[-1]),
+        slip_rate_per_day=slip_rate,
         _boot_params=boot_params,
+        _obs_timestamps=tuple(ordered_ts),
+        _obs_days=tuple(float(v) for v in xs),
+        _obs_scores=tuple(float(v) for v in ys),
     )
     return "recovering", fit, bic_scores
 
@@ -1231,7 +1775,7 @@ def fit_recovery_analysis(
     )
     if prepared is None:
         return None
-    origin, xs, _ys, _, _ = prepared
+    origin, _ordered_ts, xs, _ys, _, _ = prepared
     n = len(xs)
 
     linear_fit = fit_linear_trend(timestamps, scores, trend_window_days=trend_window_days)
@@ -1268,6 +1812,7 @@ def fit_recovery_analysis(
             min_post_peak=min_post_peak,
             delta_bic=delta_bic,
             trend_window_days=trend_window_days,
+            clearance_threshold=clearance_threshold,
         )
         return RecoveryAnalysis(
             model="gp",
@@ -1288,13 +1833,11 @@ def fit_recovery_analysis(
         min_post_peak=min_post_peak,
         delta_bic=delta_bic,
         trend_window_days=trend_window_days,
+        clearance_threshold=clearance_threshold,
     )
 
     gp_auto: GaussianProcessTrend | None = None
     if model == "auto":
-        # Semi-parametric GP: constant prior mean pre-recovery; recovery curve prior mean
-        # once gated into recovering so forecast bands glide smoothly downward instead of
-        # snapping back toward the historical mean.
         gp_auto = fit_gp_trend(
             timestamps,
             scores,

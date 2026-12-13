@@ -41,6 +41,8 @@ from eye_duction.plotting import (
 from eye_duction.recovery import (
     DEFAULT_CLEARANCE_THRESHOLD,
     ClearanceForecast,
+    ForecastStability,
+    ForecastStabilityStatus,
     GaussianProcessTrend,
     LocalSlope,
     RecoveryAnalysis,
@@ -80,6 +82,8 @@ __all__ = [
     "EquatorRaySpan",
     "EyeDetectionResult",
     "EyeGeometry",
+    "ForecastStability",
+    "ForecastStabilityStatus",
     "GaussianProcessTrend",
     "HeadPose",
     "LinearTrend",

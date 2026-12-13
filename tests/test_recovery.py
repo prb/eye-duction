@@ -76,13 +76,107 @@ def test_worsening_series_with_final_dip_never_triggers_recovery() -> None:
 
 
 def test_noisy_plateau_does_not_false_trigger_recovery() -> None:
-    """Oscillating plateau with a minor late dip must not clear the AICc gate."""
+    """Oscillating plateau with a minor late dip must not clear the BIC gate."""
     days = [float(i) for i in range(9)]
     scores = [1.35, 1.50, 1.25, 1.45, 1.52, 1.38, 1.32, 1.28, 1.24]
 
     phase, fit, _ = fit_segmented_recovery(_make_ts(days), scores, family="exp-decay")
     assert phase == "plateau"
     assert fit is None
+
+
+def test_step_change_pinned_at_rate_bound_is_rejected() -> None:
+    """A near-instant step drop hits the 0.5d half-life bound and must not report recovery."""
+    days = [float(i) for i in range(12)]
+    scores = [1.4] * 8 + [0.02, 0.01, 0.03, 0.02]
+
+    analysis = fit_recovery_analysis(_make_ts(days), scores, model="exp-decay")
+    assert analysis is not None
+    assert analysis.phase != "recovering"
+    assert analysis.recovery is None
+
+
+def test_single_afternoon_no_daily_burst_cannot_trigger_recovery() -> None:
+    """Multiple shots on one afternoon must not satisfy distinct post-peak calendar-day gate."""
+    ts = [_BASE_DT + timedelta(days=i) for i in range(6)] + [
+        _BASE_DT + timedelta(days=6, hours=0.1 * j) for j in range(4)
+    ]
+    scores = [1.4] * 6 + [1.0, 0.8, 0.7, 0.6]
+
+    for model in ("exp-decay", "hinge-linear"):
+        analysis = fit_recovery_analysis(ts, scores, model=model)
+        assert analysis is not None
+        assert analysis.phase != "recovering"
+        assert analysis.recovery is None
+
+
+def test_true_recovery_vs_leveling_off_above_zero() -> None:
+    """True recovery gives a stable CI; levelling off at 0.8 never gives a bounded CI."""
+    import numpy as np
+
+    # True recovery: 5-day plateau at 1.4 then 1.4 * exp(-0.15 * (t - 5)) over 18 days (SD 0.15)
+    for seed in (0, 1, 2):
+        rng = np.random.default_rng(seed)
+        ts_true = _make_ts([float(i) for i in range(18)])
+        ys_true = [
+            max(
+                0.05,
+                (1.4 if i <= 5 else 1.4 * math.exp(-0.15 * (i - 5))) + float(rng.normal(0, 0.15)),
+            )
+            for i in range(18)
+        ]
+        a_true = fit_recovery_analysis(ts_true, ys_true, model="auto")
+        assert a_true is not None and a_true.phase == "recovering" and a_true.recovery is not None
+        fc_true = a_true.recovery.forecast_clearance()
+        assert fc_true.stability.status == "stable"
+        assert fc_true.projected_days is not None and 12.0 <= fc_true.projected_days <= 24.0
+        assert fc_true.earliest_days is not None and fc_true.latest_days is not None
+
+    # Incomplete recovery levelling off at 0.8: never reaches 0.2 -> never report a bounded CI
+    for model in ("auto", "hinge-linear"):
+        for seed in (0, 1, 2):
+            rng = np.random.default_rng(seed)
+            ts_lvl = _make_ts([float(i) for i in range(25)])
+            ys_lvl = [
+                max(
+                    0.05,
+                    (1.4 if i <= 5 else 0.8 + 0.6 * math.exp(-0.3 * (i - 5)))
+                    + float(rng.normal(0, 0.15)),
+                )
+                for i in range(25)
+            ]
+            a_lvl = fit_recovery_analysis(ts_lvl, ys_lvl, model=model)
+            assert a_lvl is not None
+            if a_lvl.recovery is not None:
+                fc_lvl = a_lvl.recovery.forecast_clearance()
+                assert fc_lvl.stability.status in ("leveling_off", "slipping", "extrapolated_far")
+                assert fc_lvl.earliest_days is None and fc_lvl.latest_days is None
+                summary = format_recovery_summary(a_lvl)
+                assert any(
+                    tag in summary for tag in ("leveling near", "unreliable:", "far extrapolation:")
+                )
+
+
+def test_provisional_and_far_extrapolation_stability_labels() -> None:
+    """<5 post-peak days is marked provisional; >2x post-peak projection withholds bounded CI."""
+    # Only 4 post-peak days -> provisional
+    ts_short = _make_ts([float(i) for i in range(7)])
+    ys_short = [1.5, 1.5, 1.5, 1.2, 0.95, 0.75, 0.60]
+    a_short = fit_recovery_analysis(ts_short, ys_short, model="auto")
+    assert a_short is not None and a_short.recovery is not None
+    fc_short = a_short.recovery.forecast_clearance()
+    assert fc_short.stability.status == "provisional"
+    assert "provisional" in format_recovery_summary(a_short)
+
+    # Very slow decline over 6 post-peak days projecting far beyond 2x post-peak span
+    ts_slow = _make_ts([float(i) for i in range(10)])
+    ys_slow = [2.5, 2.5, 2.5, 2.5, 2.40, 2.30, 2.20, 2.11, 2.02, 1.93]
+    a_slow = fit_recovery_analysis(ts_slow, ys_slow, model="exp-decay")
+    assert a_slow is not None and a_slow.recovery is not None
+    fc_slow = a_slow.recovery.forecast_clearance()
+    assert fc_slow.stability.status == "extrapolated_far"
+    assert fc_slow.earliest_days is None and fc_slow.latest_days is None
+    assert "far extrapolation" in format_recovery_summary(a_slow)
 
 
 def test_plateau_then_exponential_recovery_is_detected_accurately() -> None:
