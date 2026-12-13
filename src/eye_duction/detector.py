@@ -44,8 +44,11 @@ DEFAULT_CACHE_MODEL_PATH = Path.home() / ".cache" / "eye-duction" / "face_landma
 _MP_RIGHT_LATERAL_CANTHUS = 33
 _MP_RIGHT_MEDIAL_CANTHUS = 133
 _MP_LEFT_LATERAL_CANTHUS = 263
+_MP_LEFT_MEDIAL_CANTHUS = 362
 _MP_RIGHT_IRIS_CENTER = 468
 _MP_RIGHT_IRIS_RING = (469, 470, 471, 472)
+_MP_LEFT_IRIS_CENTER = 473
+_MP_LEFT_IRIS_RING = (474, 475, 476, 477)
 
 
 MeasurementMode = Literal["axial", "sideways"]
@@ -757,9 +760,29 @@ class RightEyeDetector:
         self.close()
 
     def _detect_coarse_landmarks(
-        self, rgb: NDArray[np.uint8]
+        self, rgb: NDArray[np.uint8], *, eye: MeasuredEye = "right"
     ) -> tuple[Point2D, Point2D, Point2D, float, bool, HeadPose | None]:
-        """Run MediaPipe FaceLandmarker with padding fallback for tightly cropped selfies."""
+        """Run MediaPipe FaceLandmarker with padding fallback for tightly cropped selfies.
+
+        Returns the subject's ``eye`` landmarks (lateral canthus, medial canthus, iris center,
+        mean iris radius) in ``rgb`` image coordinates, plus the full-face flag and the head
+        pose, all as seen in ``rgb`` itself (no mirroring).
+        """
+        if eye == "left":
+            lat_idx, med_idx, other_lat_idx = (
+                _MP_LEFT_LATERAL_CANTHUS,
+                _MP_LEFT_MEDIAL_CANTHUS,
+                _MP_RIGHT_LATERAL_CANTHUS,
+            )
+            iris_idx, ring_idx = _MP_LEFT_IRIS_CENTER, _MP_LEFT_IRIS_RING
+        else:
+            lat_idx, med_idx, other_lat_idx = (
+                _MP_RIGHT_LATERAL_CANTHUS,
+                _MP_RIGHT_MEDIAL_CANTHUS,
+                _MP_LEFT_LATERAL_CANTHUS,
+            )
+            iris_idx, ring_idx = _MP_RIGHT_IRIS_CENTER, _MP_RIGHT_IRIS_RING
+        needed = max(lat_idx, med_idx, other_lat_idx, iris_idx, *ring_idx)
         h, w = rgb.shape[:2]
         attempts: tuple[tuple[int, int, int, int], ...] = (
             (0, 0, 0, 0),
@@ -783,30 +806,30 @@ class RightEyeDetector:
                 continue
 
             pts = result.face_landmarks[0]
-            if len(pts) <= max(_MP_RIGHT_IRIS_RING):
+            if len(pts) <= needed:
                 continue
 
             lat = Point2D(
-                x=float(pts[_MP_RIGHT_LATERAL_CANTHUS].x) * cw - left,
-                y=float(pts[_MP_RIGHT_LATERAL_CANTHUS].y) * ch - top,
+                x=float(pts[lat_idx].x) * cw - left,
+                y=float(pts[lat_idx].y) * ch - top,
             )
             med = Point2D(
-                x=float(pts[_MP_RIGHT_MEDIAL_CANTHUS].x) * cw - left,
-                y=float(pts[_MP_RIGHT_MEDIAL_CANTHUS].y) * ch - top,
+                x=float(pts[med_idx].x) * cw - left,
+                y=float(pts[med_idx].y) * ch - top,
             )
-            other_lat_x = float(pts[_MP_LEFT_LATERAL_CANTHUS].x) * cw - left
+            other_lat_x = float(pts[other_lat_idx].x) * cw - left
             full_face = (0.05 * w < lat.x < 0.95 * w) and (0.05 * w < other_lat_x < 0.95 * w)
 
             iris_c = Point2D(
-                x=float(pts[_MP_RIGHT_IRIS_CENTER].x) * cw - left,
-                y=float(pts[_MP_RIGHT_IRIS_CENTER].y) * ch - top,
+                x=float(pts[iris_idx].x) * cw - left,
+                y=float(pts[iris_idx].y) * ch - top,
             )
             radii = [
                 math.hypot(
                     (float(pts[idx].x) * cw - left) - iris_c.x,
                     (float(pts[idx].y) * ch - top) - iris_c.y,
                 )
-                for idx in _MP_RIGHT_IRIS_RING
+                for idx in ring_idx
             ]
 
             head_pose: HeadPose | None = None
@@ -833,27 +856,38 @@ class RightEyeDetector:
     ) -> EyeDetectionResult:
         """Analyze an RGB image array and return refined eye geometry and duction score.
 
-        When ``eye="left"``, the image is mirrored horizontally before running the single
-        right-eye detection pipeline, then all reported coordinates, overlay axes, and
-        anatomical head-pose angles (yaw and roll) are transformed back to the input image.
+        Face landmarks and head pose always come from a single MediaPipe pass over the input
+        image as given, so both eyes of the same photo share one detection. When
+        ``eye="left"``, the subject's left-eye landmarks are mirrored into a horizontally
+        flipped copy of the image, the single right-eye refinement pipeline runs there, and all
+        reported coordinates and overlay axes are transformed back to the input image.
         """
         if eye not in ("right", "left"):
             raise ValueError(f"Unsupported eye: {eye!r} (expected 'right' or 'left')")
         flip_for_left = eye == "left"
         work_rgb = _as_u8(np.ascontiguousarray(rgb[:, ::-1, :])) if flip_for_left else rgb
         h, w = work_rgb.shape[:2]
-        mp_lat, mp_med, mp_iris, mp_iris_r, full_face, work_pose = self._detect_coarse_landmarks(
-            work_rgb
+        mp_lat, mp_med, mp_iris, mp_iris_r, full_face, head_pose = self._detect_coarse_landmarks(
+            rgb, eye=eye
         )
-        head_pose = (
-            HeadPose(
-                yaw_deg=-work_pose.yaw_deg,
-                pitch_deg=work_pose.pitch_deg,
-                roll_deg=-work_pose.roll_deg,
+        work_pose = head_pose
+        if flip_for_left:
+            # Column c of the input is column (w - 1) - c of work_rgb; the same mapping is
+            # inverted below when results are transformed back to the input image.
+            max_x = float(w - 1)
+            mp_lat = Point2D(max_x - mp_lat.x, mp_lat.y)
+            mp_med = Point2D(max_x - mp_med.x, mp_med.y)
+            mp_iris = Point2D(max_x - mp_iris.x, mp_iris.y)
+            # Pose as seen in the mirrored work image, so the right-eye gates apply unchanged.
+            work_pose = (
+                HeadPose(
+                    yaw_deg=-head_pose.yaw_deg,
+                    pitch_deg=head_pose.pitch_deg,
+                    roll_deg=-head_pose.roll_deg,
+                )
+                if head_pose is not None
+                else None
             )
-            if (flip_for_left and work_pose is not None)
-            else work_pose
-        )
         mp_eye_width = math.hypot(mp_med.x - mp_lat.x, mp_med.y - mp_lat.y)
         if mp_eye_width < 15.0:
             raise DetectionError(f"Detected eye width too small ({mp_eye_width:.1f} px)")
@@ -1099,9 +1133,13 @@ def calibrate_from_references(
       averages both eyes to cancel minor head yaw. In ``sideways`` mode, also measures the
       straight-ahead lateral conjunctiva ratio ``gap / (2r)`` used as the 4.0 anchor.
     - other_eye_path: photo of the opposite (healthy) eye fully abducted to its lateral canthus
-      (left eye when ``eye="right"``, right eye when ``eye="left"``); mirrored onto the measured
-      eye to establish the score = 0.0 reference in ``axial`` mode.
+      (left eye when ``eye="right"``, right eye when ``eye="left"``); measured in its own
+      anatomical frame to establish the score = 0.0 reference in ``axial`` mode.
+
+    The opposite eye is measured directly (``eye=`` the other eye) on the same image, so both
+    eyes come from one landmark detection and the anchors do not depend on ``eye``.
     """
+    opposite: MeasuredEye = "left" if eye == "right" else "right"
     straight_pupil = DEFAULT_STRAIGHT_AHEAD_RATIO
     straight_sclera: float | None = None
     buried_pupil: float | None = None
@@ -1113,7 +1151,7 @@ def calibrate_from_references(
             pupil_vals = [primary_res.measurement.pupil_rel_pos]
             sclera_vals = [primary_res.measurement.lateral_sclera_ratio]
             if primary_res.full_face:
-                opp_res = detector.detect_file(straight_path, mirrored=not mirrored, eye=eye)
+                opp_res = detector.detect_file(straight_path, mirrored=mirrored, eye=opposite)
                 if opp_res.measurement is not None:
                     pupil_vals.append(opp_res.measurement.pupil_rel_pos)
                     sclera_vals.append(opp_res.measurement.lateral_sclera_ratio)
@@ -1132,7 +1170,7 @@ def calibrate_from_references(
                 gap_vals.append(sw_primary.sideways.measurement.gap_over_2r)
             if sw_primary.full_face:
                 sw_opp = detector.detect_file(
-                    straight_path, mirrored=not mirrored, mode="sideways", eye=eye
+                    straight_path, mirrored=mirrored, mode="sideways", eye=opposite
                 )
                 if sw_opp.sideways is not None and sw_opp.sideways.measurement.gap_over_2r > 0.0:
                     gap_vals.append(sw_opp.sideways.measurement.gap_over_2r)
@@ -1140,7 +1178,7 @@ def calibrate_from_references(
                 straight_gap_over_2r = float(np.mean(gap_vals))
 
     if other_eye_path is not None:
-        other_res = detector.detect_file(other_eye_path, mirrored=not mirrored, eye=eye)
+        other_res = detector.detect_file(other_eye_path, mirrored=mirrored, eye=opposite)
         if other_res.measurement is not None:
             buried_pupil = other_res.measurement.pupil_rel_pos
 
