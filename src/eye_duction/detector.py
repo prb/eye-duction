@@ -43,20 +43,27 @@ DEFAULT_CACHE_MODEL_PATH = Path.home() / ".cache" / "eye-duction" / "face_landma
 # MediaPipe FaceLandmarker anatomical right-eye and left-eye indices
 _MP_RIGHT_LATERAL_CANTHUS = 33
 _MP_RIGHT_MEDIAL_CANTHUS = 133
-_MP_LEFT_LATERAL_CANTHUS = 263
 _MP_RIGHT_IRIS_CENTER = 468
 _MP_RIGHT_IRIS_RING = (469, 470, 471, 472)
+
+_MP_LEFT_LATERAL_CANTHUS = 263
+_MP_LEFT_MEDIAL_CANTHUS = 362
+_MP_LEFT_IRIS_CENTER = 473
+_MP_LEFT_IRIS_RING = (474, 475, 476, 477)
 
 
 MeasurementMode = Literal["axial", "sideways"]
 MeasuredEye = Literal["right", "left"]
 
+_SIDEWAYS_TOTAL_RAYS = 9
 _SIDEWAYS_MIN_VALID_RAYS = 3
+_SIDEWAYS_BURIED_MAX_RAYS = 1
 _SIDEWAYS_MIN_RAY_SPAN_PX = 2.0
 _SIDEWAYS_MIN_EYE_WIDTH_PX = 80.0
 _SIDEWAYS_WRONG_WAY_YAW_DEG = -15.0
 DEFAULT_SIDEWAYS_MIN_YAW_DEG = 25.0
 DEFAULT_SIDEWAYS_MAX_PITCH_DEG = 15.0
+DEFAULT_SIDEWAYS_MIN_RAYS = 5
 
 
 class DetectionError(RuntimeError):
@@ -64,7 +71,7 @@ class DetectionError(RuntimeError):
 
 
 class PoseSkippedError(DetectionError):
-    """Raised when a photo fails sideways head-pose gating (recorded as status='skipped')."""
+    """Raised when a photo fails sideways pose or ray-consensus gating (status='skipped')."""
 
     def __init__(
         self,
@@ -73,12 +80,14 @@ class PoseSkippedError(DetectionError):
         head_pose: HeadPose | None,
         eye_width_px: float,
         full_face: bool,
+        rays_used: int | None = None,
     ) -> None:
         super().__init__(reason)
         self.reason = reason
         self.head_pose = head_pose
         self.eye_width_px = eye_width_px
         self.full_face = full_face
+        self.rays_used = rays_used
 
 
 @dataclass(frozen=True)
@@ -565,13 +574,15 @@ def _measure_two_valley_conjunctiva(
         nx, ny = -nx, -ny
 
     # 1. Sample the always-visible medial sclera patch as our in-frame white-balance reference.
+    # Stay slightly above the lower lid margin and filter for both bright AND cool (low R-B)
+    # pixels so pink caruncle or eyelid tissue cannot contaminate the white-balance card.
     ic_to_med = (mp_med_roi.x - iris_roi.x) * ux + (mp_med_roi.y - iris_roi.y) * uy
-    ms_end = min(1.80 * iris_radius, max(1.20 * iris_radius, ic_to_med - 0.25 * iris_radius))
-    ms_s = np.arange(1.12 * iris_radius, max(1.15 * iris_radius, ms_end), 1.0)
+    ms_end = min(1.60 * iris_radius, max(1.20 * iris_radius, ic_to_med - 0.30 * iris_radius))
+    ms_s = np.arange(1.10 * iris_radius, max(1.15 * iris_radius, ms_end), 1.0)
     ms_r_chunks: list[NDArray[np.float32]] = []
     ms_g_chunks: list[NDArray[np.float32]] = []
     ms_b_chunks: list[NDArray[np.float32]] = []
-    for ms_y_off in np.linspace(-0.05 * iris_radius, 0.20 * iris_radius, 5):
+    for ms_y_off in np.linspace(-0.20 * iris_radius, 0.10 * iris_radius, 5):
         xs = np.clip(np.round(iris_roi.x + ms_y_off * nx + ms_s * ux).astype(int), 0, rw - 1)
         ys = np.clip(np.round(iris_roi.y + ms_y_off * ny + ms_s * uy).astype(int), 0, rh - 1)
         ms_r_chunks.append(r_raw[ys, xs])
@@ -582,7 +593,11 @@ def _measure_two_valley_conjunctiva(
     ms_g_all = np.concatenate(ms_g_chunks)
     ms_b_all = np.concatenate(ms_b_chunks)
     ms_lum = 0.299 * ms_r_all + 0.587 * ms_g_all + 0.114 * ms_b_all
-    bright_mask = ms_lum >= np.median(ms_lum)
+    ms_redness = (ms_r_all - ms_b_all) / np.maximum(ms_r_all, 1.0)
+    bright_cool = (ms_lum >= np.percentile(ms_lum, 40)) & (
+        ms_redness <= np.percentile(ms_redness, 50)
+    )
+    bright_mask = bright_cool if np.any(bright_cool) else (ms_lum >= np.median(ms_lum))
     ms_r = max(15.0, float(np.median(ms_r_all[bright_mask])))
     ms_g = max(15.0, float(np.median(ms_g_all[bright_mask])))
     ms_b = max(15.0, float(np.median(ms_b_all[bright_mask])))
@@ -621,8 +636,8 @@ def _measure_two_valley_conjunctiva(
 
         r_edge = math.sqrt(max(0.0, iris_radius * iris_radius - y_off * y_off))
 
-        # Valley 1: dark lateral limbus trough near r_edge
-        v1_mask = (s_grid >= r_edge - 0.16 * iris_radius) & (s_grid <= r_edge + 0.06 * iris_radius)
+        # Valley 1: dark lateral limbus trough at/inside r_edge (never out in the canthus crease)
+        v1_mask = (s_grid >= r_edge - 0.16 * iris_radius) & (s_grid <= r_edge + 0.02 * iris_radius)
         if not np.any(v1_mask):
             ray_spans.append(EquatorRaySpan(y_off, 0.0, 0.0, False))
             continue
@@ -633,7 +648,7 @@ def _measure_two_valley_conjunctiva(
         cool_enough = (t_skin <= 0.62) & (rb_prof <= 0.65 * max(0.08, skin_rb))
 
         # Sclera must rise immediately outside the lateral limbus (prevents jumping lid crease)
-        max_start_s = r_edge + max(2.5, 0.09 * iris_radius)
+        max_start_s = r_edge + max(1.5, 0.055 * iris_radius)
         start_idx: int | None = None
         for idx in range(v1_idx + 1, len(s_grid)):
             if float(s_grid[idx]) > max_start_s:
@@ -660,7 +675,7 @@ def _measure_two_valley_conjunctiva(
                 if wv > peak_w:
                     peak_w = wv
                     peak_idx = idx
-                if wv >= w_v1 + 0.35 * (peak_w - w_v1):
+                if wv >= w_v1 + 0.50 * (peak_w - w_v1):
                     last_cool_idx = idx
                 else:
                     exit_idx = idx
@@ -757,14 +772,40 @@ class RightEyeDetector:
         self.close()
 
     def _detect_coarse_landmarks(
-        self, rgb: NDArray[np.uint8]
+        self,
+        rgb: NDArray[np.uint8],
+        *,
+        eye: MeasuredEye = "right",
     ) -> tuple[Point2D, Point2D, Point2D, float, bool, HeadPose | None]:
-        """Run MediaPipe FaceLandmarker with padding fallback for tightly cropped selfies."""
+        """Run MediaPipe FaceLandmarker on un-mirrored rgb and extract landmarks for `eye`."""
         h, w = rgb.shape[:2]
+        if eye == "right":
+            lat_idx = _MP_RIGHT_LATERAL_CANTHUS
+            med_idx = _MP_RIGHT_MEDIAL_CANTHUS
+            other_lat_idx = _MP_LEFT_LATERAL_CANTHUS
+            iris_center_idx = _MP_RIGHT_IRIS_CENTER
+            iris_ring = _MP_RIGHT_IRIS_RING
+            eye_pad_attempts: tuple[tuple[int, int, int, int], ...] = (
+                (0, 0, 0, w // 2),
+                (h // 4, h // 4, w // 4, w // 2),
+            )
+        else:
+            lat_idx = _MP_LEFT_LATERAL_CANTHUS
+            med_idx = _MP_LEFT_MEDIAL_CANTHUS
+            other_lat_idx = _MP_RIGHT_LATERAL_CANTHUS
+            iris_center_idx = _MP_LEFT_IRIS_CENTER
+            iris_ring = _MP_LEFT_IRIS_RING
+            eye_pad_attempts = (
+                (0, 0, w // 2, 0),
+                (h // 4, h // 4, w // 2, w // 4),
+            )
+
+        # Try symmetric frames first so oblique faces near either frame edge are detected
+        # cleanly, then fall back to single-eye close-up padding on the opposite side.
         attempts: tuple[tuple[int, int, int, int], ...] = (
             (0, 0, 0, 0),
-            (0, 0, 0, w // 2),
-            (h // 4, h // 4, w // 4, w // 2),
+            (h // 4, h // 4, w // 4, w // 4),
+            *eye_pad_attempts,
         )
 
         for top, bottom, left, right in attempts:
@@ -783,30 +824,30 @@ class RightEyeDetector:
                 continue
 
             pts = result.face_landmarks[0]
-            if len(pts) <= max(_MP_RIGHT_IRIS_RING):
+            if len(pts) <= max(iris_ring):
                 continue
 
             lat = Point2D(
-                x=float(pts[_MP_RIGHT_LATERAL_CANTHUS].x) * cw - left,
-                y=float(pts[_MP_RIGHT_LATERAL_CANTHUS].y) * ch - top,
+                x=float(pts[lat_idx].x) * cw - left,
+                y=float(pts[lat_idx].y) * ch - top,
             )
             med = Point2D(
-                x=float(pts[_MP_RIGHT_MEDIAL_CANTHUS].x) * cw - left,
-                y=float(pts[_MP_RIGHT_MEDIAL_CANTHUS].y) * ch - top,
+                x=float(pts[med_idx].x) * cw - left,
+                y=float(pts[med_idx].y) * ch - top,
             )
-            other_lat_x = float(pts[_MP_LEFT_LATERAL_CANTHUS].x) * cw - left
+            other_lat_x = float(pts[other_lat_idx].x) * cw - left
             full_face = (0.05 * w < lat.x < 0.95 * w) and (0.05 * w < other_lat_x < 0.95 * w)
 
             iris_c = Point2D(
-                x=float(pts[_MP_RIGHT_IRIS_CENTER].x) * cw - left,
-                y=float(pts[_MP_RIGHT_IRIS_CENTER].y) * ch - top,
+                x=float(pts[iris_center_idx].x) * cw - left,
+                y=float(pts[iris_center_idx].y) * ch - top,
             )
             radii = [
                 math.hypot(
                     (float(pts[idx].x) * cw - left) - iris_c.x,
                     (float(pts[idx].y) * ch - top) - iris_c.y,
                 )
-                for idx in _MP_RIGHT_IRIS_RING
+                for idx in iris_ring
             ]
 
             head_pose: HeadPose | None = None
@@ -830,21 +871,48 @@ class RightEyeDetector:
         eye: MeasuredEye = "right",
         min_yaw_deg: float | None = None,
         max_pitch_deg: float | None = None,
+        min_rays: int | None = None,
     ) -> EyeDetectionResult:
         """Analyze an RGB image array and return refined eye geometry and duction score.
 
-        When ``eye="left"``, the image is mirrored horizontally before running the single
-        right-eye detection pipeline, then all reported coordinates, overlay axes, and
-        anatomical head-pose angles (yaw and roll) are transformed back to the input image.
+        When ``eye="left"``, runs the shared right-eye pipeline on a horizontally mirrored
+        working image (with symmetric border padding and automatic fallback to un-mirrored
+        left-eye MediaPipe landmarks if mirrored detection fails), then transforms all
+        reported coordinates, overlay axes, and anatomical head-pose angles back to the
+        input image.
         """
         if eye not in ("right", "left"):
             raise ValueError(f"Unsupported eye: {eye!r} (expected 'right' or 'left')")
         flip_for_left = eye == "left"
         work_rgb = _as_u8(np.ascontiguousarray(rgb[:, ::-1, :])) if flip_for_left else rgb
         h, w = work_rgb.shape[:2]
-        mp_lat, mp_med, mp_iris, mp_iris_r, full_face, work_pose = self._detect_coarse_landmarks(
-            work_rgb
-        )
+        if flip_for_left:
+            try:
+                mp_lat, mp_med, mp_iris, mp_iris_r, full_face, work_pose = (
+                    self._detect_coarse_landmarks(work_rgb, eye="right")
+                )
+            except DetectionError:
+                # Fallback to un-mirrored MediaPipe detection if image handedness caused a miss
+                u_lat, u_med, u_iris, mp_iris_r, full_face, u_pose = self._detect_coarse_landmarks(
+                    rgb, eye="left"
+                )
+                max_x_f = float(w - 1)
+                mp_lat = Point2D(max_x_f - u_lat.x, u_lat.y)
+                mp_med = Point2D(max_x_f - u_med.x, u_med.y)
+                mp_iris = Point2D(max_x_f - u_iris.x, u_iris.y)
+                work_pose = (
+                    HeadPose(
+                        yaw_deg=-u_pose.yaw_deg,
+                        pitch_deg=u_pose.pitch_deg,
+                        roll_deg=-u_pose.roll_deg,
+                    )
+                    if u_pose is not None
+                    else None
+                )
+        else:
+            mp_lat, mp_med, mp_iris, mp_iris_r, full_face, work_pose = (
+                self._detect_coarse_landmarks(work_rgb, eye="right")
+            )
         head_pose = (
             HeadPose(
                 yaw_deg=-work_pose.yaw_deg,
@@ -981,6 +1049,21 @@ class RightEyeDetector:
                 iris_radius=iris_r,
                 straight_gap_over_2r=active_cal.straight_gap_over_2r,
             )
+            sw_valid = sideways_details.measurement.valid_rays
+            sw_total = sideways_details.measurement.total_rays
+            if (
+                min_rays is not None
+                and min_rays > _SIDEWAYS_BURIED_MAX_RAYS
+                and _SIDEWAYS_BURIED_MAX_RAYS < sw_valid < min_rays
+            ):
+                raise PoseSkippedError(
+                    f"low equator-ray consensus ({sw_valid}/{sw_total} rays; "
+                    f"need >= {min_rays} or <= {_SIDEWAYS_BURIED_MAX_RAYS} for buried)",
+                    head_pose=head_pose,
+                    eye_width_px=mp_eye_width,
+                    full_face=full_face,
+                    rays_used=sw_valid,
+                )
         else:
             (
                 lat_roi,
@@ -1071,6 +1154,7 @@ class RightEyeDetector:
         eye: MeasuredEye = "right",
         min_yaw_deg: float | None = None,
         max_pitch_deg: float | None = None,
+        min_rays: int | None = None,
     ) -> EyeDetectionResult:
         """Load an image file and analyze the requested eye."""
         rgb = load_image_rgb(path, mirrored=mirrored)
@@ -1081,6 +1165,7 @@ class RightEyeDetector:
             eye=eye,
             min_yaw_deg=min_yaw_deg,
             max_pitch_deg=max_pitch_deg,
+            min_rays=min_rays,
         )
 
 
@@ -1099,13 +1184,14 @@ def calibrate_from_references(
       averages both eyes to cancel minor head yaw. In ``sideways`` mode, also measures the
       straight-ahead lateral conjunctiva ratio ``gap / (2r)`` used as the 4.0 anchor.
     - other_eye_path: photo of the opposite (healthy) eye fully abducted to its lateral canthus
-      (left eye when ``eye="right"``, right eye when ``eye="left"``); mirrored onto the measured
-      eye to establish the score = 0.0 reference in ``axial`` mode.
+      (left eye when ``eye="right"``, right eye when ``eye="left"``); establishes the score = 0.0
+      reference in ``axial`` mode without mirroring the full image for landmark detection.
     """
     straight_pupil = DEFAULT_STRAIGHT_AHEAD_RATIO
     straight_sclera: float | None = None
     buried_pupil: float | None = None
     straight_gap_over_2r: float | None = None
+    other_eye: MeasuredEye = "left" if eye == "right" else "right"
 
     if straight_path is not None:
         primary_res = detector.detect_file(straight_path, mirrored=mirrored, eye=eye)
@@ -1113,7 +1199,7 @@ def calibrate_from_references(
             pupil_vals = [primary_res.measurement.pupil_rel_pos]
             sclera_vals = [primary_res.measurement.lateral_sclera_ratio]
             if primary_res.full_face:
-                opp_res = detector.detect_file(straight_path, mirrored=not mirrored, eye=eye)
+                opp_res = detector.detect_file(straight_path, mirrored=mirrored, eye=other_eye)
                 if opp_res.measurement is not None:
                     pupil_vals.append(opp_res.measurement.pupil_rel_pos)
                     sclera_vals.append(opp_res.measurement.lateral_sclera_ratio)
@@ -1132,16 +1218,19 @@ def calibrate_from_references(
                 gap_vals.append(sw_primary.sideways.measurement.gap_over_2r)
             if sw_primary.full_face:
                 sw_opp = detector.detect_file(
-                    straight_path, mirrored=not mirrored, mode="sideways", eye=eye
+                    straight_path, mirrored=mirrored, mode="sideways", eye=other_eye
                 )
                 if sw_opp.sideways is not None and sw_opp.sideways.measurement.gap_over_2r > 0.0:
                     gap_vals.append(sw_opp.sideways.measurement.gap_over_2r)
             if gap_vals:
                 straight_gap_over_2r = float(np.mean(gap_vals))
 
-    if other_eye_path is not None:
-        other_res = detector.detect_file(other_eye_path, mirrored=not mirrored, eye=eye)
-        if other_res.measurement is not None:
+    if other_eye_path is not None and mode == "axial":
+        other_res = detector.detect_file(other_eye_path, mirrored=mirrored, eye=other_eye)
+        if (
+            other_res.measurement is not None
+            and 0.0 <= other_res.measurement.pupil_rel_pos < straight_pupil
+        ):
             buried_pupil = other_res.measurement.pupil_rel_pos
 
     return Calibration(
@@ -1200,8 +1289,8 @@ def render_debug_overlay(
         )
         cv2.circle(crop_bgr, _pt(pup), 3, (0, 0, 255), -1, cv2.LINE_AA)
 
-        # Draw orange equator-ray wedge when consensus is reached (keeps 0.0 mm overlays clean)
-        if sw_m.valid_rays >= _SIDEWAYS_MIN_VALID_RAYS:
+        # Draw orange equator-ray wedge when positive gap is detected (keeps 0.0 mm overlays clean)
+        if sw_m.gap_px > 0.0:
             for ray in sw.ray_spans:
                 if ray.valid:
                     bx = iri[0] + ray.y_offset_px * nx
@@ -1210,10 +1299,15 @@ def render_debug_overlay(
                     p_end = (bx - ray.end_s_px * ux, by - ray.end_s_px * uy)
                     cv2.line(crop_bgr, _pt(p_start), _pt(p_end), (0, 180, 255), 2, cv2.LINE_AA)
 
+        ray_lbl = (
+            f"Sclera rays: {sw_m.valid_rays}/{sw_m.total_rays} (buried)"
+            if sw_m.gap_px == 0.0
+            else f"Rays: {sw_m.valid_rays}/{sw_m.total_rays}"
+        )
         line1 = f"Score: {sw_m.score:.2f} / 4.00 (raw {sw_m.score_raw:.2f})"
         line2 = (
             f"Gap: {sw_m.est_mm:.1f} mm ({sw_m.gap_px:.1f} px, {sw_m.gap_over_2r:.3f} x 2r)  |  "
-            f"Iris R: {sw_m.iris_radius_px:.1f} px  |  Rays: {sw_m.valid_rays}/{sw_m.total_rays}"
+            f"Iris R: {sw_m.iris_radius_px:.1f} px  |  {ray_lbl}"
         )
     else:
         if meas is None:

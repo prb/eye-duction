@@ -21,6 +21,7 @@ import cv2
 
 from eye_duction.detector import (
     DEFAULT_SIDEWAYS_MAX_PITCH_DEG,
+    DEFAULT_SIDEWAYS_MIN_RAYS,
     DEFAULT_SIDEWAYS_MIN_YAW_DEG,
     DetectionError,
     EyeDetectionResult,
@@ -95,6 +96,7 @@ class TimeSeriesRecord:
     mode: MeasurementMode = "axial"
     eye: MeasuredEye = "right"
     conjunctiva_gap_mm: float | None = None
+    rays_used: int | None = None
 
 
 CSV_COLUMNS: tuple[str, ...] = (
@@ -122,6 +124,7 @@ CSV_COLUMNS: tuple[str, ...] = (
     "mode",
     "eye",
     "conjunctiva_gap_mm",
+    "rays_used",
     "error",
 )
 
@@ -264,6 +267,7 @@ def process_directory(
     max_yaw_deg: float | None = None,
     min_yaw_deg: float | None = None,
     max_pitch_deg: float | None = None,
+    min_rays: int | None = None,
     mirrored: bool = False,
     excluded_refs: list[Path] | None = None,
 ) -> tuple[list[TimeSeriesRecord], Calibration]:
@@ -274,12 +278,18 @@ def process_directory(
         raise ValueError("max_yaw_deg must be positive")
     if mode == "sideways" and max_yaw_deg is not None:
         raise ValueError("max_yaw_deg is only supported in axial mode")
-    if mode == "axial" and (min_yaw_deg is not None or max_pitch_deg is not None):
-        raise ValueError("min_yaw_deg and max_pitch_deg are only supported in sideways mode")
+    if mode == "axial" and (
+        min_yaw_deg is not None or max_pitch_deg is not None or min_rays is not None
+    ):
+        raise ValueError(
+            "min_yaw_deg, max_pitch_deg, and min_rays are only supported in sideways mode"
+        )
     if min_yaw_deg is not None and (not math.isfinite(min_yaw_deg) or min_yaw_deg < 0.0):
         raise ValueError("min_yaw_deg must be non-negative")
     if max_pitch_deg is not None and (not math.isfinite(max_pitch_deg) or max_pitch_deg < 0.0):
         raise ValueError("max_pitch_deg must be non-negative")
+    if min_rays is not None and not (0 <= min_rays <= 9):
+        raise ValueError("min_rays must be between 0 and 9")
     if straight_gap_over_2r is not None and (
         not math.isfinite(straight_gap_over_2r) or straight_gap_over_2r <= 0.0
     ):
@@ -287,9 +297,11 @@ def process_directory(
 
     eff_min_yaw: float | None = None
     eff_max_pitch: float | None = None
+    eff_min_rays: int | None = None
     if mode == "sideways":
         eff_min_yaw = DEFAULT_SIDEWAYS_MIN_YAW_DEG if min_yaw_deg is None else min_yaw_deg
         eff_max_pitch = DEFAULT_SIDEWAYS_MAX_PITCH_DEG if max_pitch_deg is None else max_pitch_deg
+        eff_min_rays = DEFAULT_SIDEWAYS_MIN_RAYS if min_rays is None else min_rays
 
     raw_image_paths = list_image_files(input_dir)
     image_paths, excluded_paths = _exclude_reference_files(
@@ -354,6 +366,7 @@ def process_directory(
                     eye=eye,
                     min_yaw_deg=eff_min_yaw,
                     max_pitch_deg=eff_max_pitch,
+                    min_rays=eff_min_rays,
                 )
                 meas = result.measurement
                 pose = result.head_pose
@@ -440,6 +453,7 @@ def process_directory(
                         mode=mode,
                         eye=eye,
                         conjunctiva_gap_mm=sw_m.est_mm if sw_m is not None else None,
+                        rays_used=sw_m.valid_rays if sw_m is not None else None,
                     )
                 )
             except PoseSkippedError as exc:
@@ -471,6 +485,7 @@ def process_directory(
                         mode=mode,
                         eye=eye,
                         conjunctiva_gap_mm=None,
+                        rays_used=exc.rays_used,
                     )
                 )
             except (DetectionError, ValueError, OSError) as exc:
@@ -501,6 +516,7 @@ def process_directory(
                         mode=mode,
                         eye=eye,
                         conjunctiva_gap_mm=None,
+                        rays_used=None,
                     )
                 )
     return records, calibration
@@ -539,6 +555,7 @@ def write_csv(records: Sequence[TimeSeriesRecord], output_path: Path) -> None:
                     rec.mode,
                     rec.eye,
                     _fmt_float(rec.conjunctiva_gap_mm, 2),
+                    "" if rec.rays_used is None else str(rec.rays_used),
                     rec.error,
                 ]
             )
@@ -561,6 +578,16 @@ def _non_negative_float(raw: str) -> float:
         raise argparse.ArgumentTypeError(f"invalid float value: {raw!r}") from exc
     if not math.isfinite(value) or value < 0.0:
         raise argparse.ArgumentTypeError(f"value must be non-negative, got {raw!r}")
+    return value
+
+
+def _ray_count_int(raw: str) -> int:
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid integer value: {raw!r}") from exc
+    if not (0 <= value <= 9):
+        raise argparse.ArgumentTypeError(f"min-rays must be between 0 and 9, got {raw!r}")
     return value
 
 
@@ -1060,6 +1087,16 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--min-rays",
+        type=_ray_count_int,
+        default=None,
+        help=(
+            "Minimum valid equator rays out of 9 required for a positive sideways sclera "
+            f"measurement (sideways mode only; default: {DEFAULT_SIDEWAYS_MIN_RAYS}; "
+            "0-1 rays indicate a buried 0.0 eye, 2..(min-rays-1) are skipped; pass 0 to disable)"
+        ),
+    )
+    parser.add_argument(
         "--no-pose-panel",
         action="store_true",
         help="Disable the companion head-pose panel below the timeline chart in sideways mode",
@@ -1149,8 +1186,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             "--max-yaw is only supported with --mode axial "
             "(sideways mode uses intentional head turns)"
         )
-    if mode == "axial" and (args.min_yaw is not None or args.max_pitch is not None):
-        parser.error("--min-yaw and --max-pitch are only supported with --mode sideways")
+    if mode == "axial" and (
+        args.min_yaw is not None or args.max_pitch is not None or args.min_rays is not None
+    ):
+        parser.error(
+            "--min-yaw, --max-pitch, and --min-rays are only supported with --mode sideways"
+        )
     if args.no_daily and args.daily_stat is not None:
         parser.error("--daily-stat cannot be combined with --no-daily")
     excluded_refs: list[Path] = []
@@ -1169,6 +1210,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_yaw_deg=args.max_yaw,
             min_yaw_deg=args.min_yaw,
             max_pitch_deg=args.max_pitch,
+            min_rays=args.min_rays,
             mirrored=args.mirrored,
             excluded_refs=excluded_refs,
         )

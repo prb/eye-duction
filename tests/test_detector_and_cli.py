@@ -304,10 +304,12 @@ def test_cli_sideways_mode_end_to_end(tmp_path: Path) -> None:
     assert by_name["straight_copy.jpg"]["status"] == "ok"
     assert float(by_name["straight_copy.jpg"]["conjunctiva_gap_mm"]) >= 3.0
     assert float(by_name["straight_copy.jpg"]["score"]) >= 3.4
+    assert int(by_name["straight_copy.jpg"]["rays_used"]) >= 7
 
     assert by_name["IMG_5100.png"]["mode"] == "sideways"
     assert by_name["IMG_5100.png"]["status"] == "ok"
     assert 0.2 <= float(by_name["IMG_5100.png"]["conjunctiva_gap_mm"]) <= 1.5
+    assert int(by_name["IMG_5100.png"]["rays_used"]) >= 5
 
 
 def test_sideways_excludes_reference_files_and_skips_under_turned(
@@ -352,12 +354,15 @@ def test_sideways_excludes_reference_files_and_skips_under_turned(
 
 
 def test_cli_rejects_sideways_pose_flags_in_axial_mode(tmp_path: Path) -> None:
-    """--min-yaw and --max-pitch are rejected in axial mode and with invalid values."""
+    """--min-yaw, --max-pitch, and --min-rays are rejected in axial mode and with invalid values."""
     for bad_args in (
         [str(tmp_path), "--mode", "axial", "--min-yaw", "20"],
         [str(tmp_path), "--mode", "axial", "--max-pitch", "10"],
+        [str(tmp_path), "--mode", "axial", "--min-rays", "5"],
         [str(tmp_path), "--mode", "sideways", "--min-yaw", "-5"],
         [str(tmp_path), "--mode", "sideways", "--max-pitch", "-1"],
+        [str(tmp_path), "--mode", "sideways", "--min-rays", "-1"],
+        [str(tmp_path), "--mode", "sideways", "--min-rays", "10"],
     ):
         with pytest.raises(SystemExit) as exc_info:
             main(bad_args)
@@ -367,6 +372,10 @@ def test_cli_rejects_sideways_pose_flags_in_axial_mode(tmp_path: Path) -> None:
         process_directory(tmp_path, mode="axial", min_yaw_deg=20.0)
     with pytest.raises(ValueError, match="sideways mode"):
         process_directory(tmp_path, mode="axial", max_pitch_deg=15.0)
+    with pytest.raises(ValueError, match="sideways mode"):
+        process_directory(tmp_path, mode="axial", min_rays=5)
+    with pytest.raises(ValueError, match="between 0 and 9"):
+        process_directory(tmp_path, mode="sideways", min_rays=10)
 
 
 @pytest.mark.parametrize("bad_ratio", ["0", "-0.3", "nan", "inf"])
@@ -402,7 +411,7 @@ def test_sideways_mode_rejects_occluded_or_unrefined_eye(
         monkeypatch.setattr(
             detector,
             "_detect_coarse_landmarks",
-            lambda _rgb: (
+            lambda _rgb, *, eye="right": (
                 Point2D(100.0, 100.0),
                 Point2D(146.0, 100.0),
                 Point2D(123.0, 100.0),
@@ -418,7 +427,7 @@ def test_sideways_mode_rejects_occluded_or_unrefined_eye(
         monkeypatch.setattr(
             detector,
             "_detect_coarse_landmarks",
-            lambda _rgb: (
+            lambda _rgb, *, eye="right": (
                 Point2D(100.0, 100.0),
                 Point2D(146.0, 100.0),
                 Point2D(123.0, 100.0),
@@ -436,7 +445,7 @@ def test_sideways_mode_rejects_occluded_or_unrefined_eye(
         monkeypatch.setattr(
             detector,
             "_detect_coarse_landmarks",
-            lambda _rgb: (
+            lambda _rgb, *, eye="right": (
                 Point2D(100.0, 100.0),
                 Point2D(220.0, 100.0),
                 Point2D(160.0, 100.0),
@@ -452,7 +461,7 @@ def test_sideways_mode_rejects_occluded_or_unrefined_eye(
         monkeypatch.setattr(
             detector,
             "_detect_coarse_landmarks",
-            lambda _rgb: (
+            lambda _rgb, *, eye="right": (
                 Point2D(100.0, 100.0),
                 Point2D(220.0, 100.0),
                 Point2D(160.0, 100.0),
@@ -468,7 +477,7 @@ def test_sideways_mode_rejects_occluded_or_unrefined_eye(
         monkeypatch.setattr(
             detector,
             "_detect_coarse_landmarks",
-            lambda _rgb: (
+            lambda _rgb, *, eye="right": (
                 Point2D(100.0, 100.0),
                 Point2D(220.0, 100.0),
                 Point2D(160.0, 100.0),
@@ -610,11 +619,19 @@ def test_left_eye_mirror_symmetry_axial_and_sideways() -> None:
             detector,
             straight_path=STRAIGHT_REF,
             other_eye_path=OTHER_EYE_REF,
+            mirrored=True,
             mode="axial",
             eye="left",
         )
-        assert cal_l.straight_ahead_ratio == pytest.approx(cal_r.straight_ahead_ratio, abs=1e-6)
+        assert cal_l.straight_ahead_ratio == pytest.approx(cal_r.straight_ahead_ratio, abs=0.05)
         assert cal_l.buried_pupil_ratio is not None
+        assert 0.05 <= cal_l.buried_pupil_ratio <= 0.20
+
+        # Direct left-eye detection on OTHER_EYE_REF (buried left eye) yields 0.00 in sideways mode
+        other_left_sw = detector.detect_file(OTHER_EYE_REF, mode="sideways", eye="left", min_rays=5)
+        assert other_left_sw.sideways is not None
+        assert other_left_sw.sideways.measurement.score == 0.0
+        assert other_left_sw.sideways.measurement.valid_rays <= 1
 
         # Axial mode exact mirror symmetry
         res_r = detector.detect_rgb(rgb, calibration=cal_r, mode="axial", eye="right")
@@ -669,17 +686,48 @@ def test_left_eye_mirror_symmetry_axial_and_sideways() -> None:
         assert ov_l.shape[0] > 100 and ov_l.shape[1] > 100
 
 
+def test_left_eye_falls_back_to_unmirrored_landmarks_on_mirrored_miss(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If MediaPipe misses a mirrored image for eye='left', un-mirrored left landmarks recover."""
+    rgb = load_image_rgb(STRAIGHT_REF)
+    with RightEyeDetector(allow_download=False) as detector:
+        real_detect = detector._detect_coarse_landmarks
+        seen_eyes: list[str] = []
+
+        def _fail_mirrored_right(
+            img: np.ndarray[tuple[int, ...], np.dtype[np.uint8]],
+            *,
+            eye: str = "right",
+        ) -> tuple[Point2D, Point2D, Point2D, float, bool, HeadPose | None]:
+            seen_eyes.append(eye)
+            if eye == "right":
+                raise DetectionError("No face landmarks detected in image")
+            return real_detect(img, eye="left")
+
+        monkeypatch.setattr(detector, "_detect_coarse_landmarks", _fail_mirrored_right)
+        res = detector.detect_rgb(rgb, mode="axial", eye="left")
+
+    assert seen_eyes == ["right", "left"]
+    assert res.eye == "left"
+    assert res.measurement is not None
+    assert res.pupil_refined is True
+    assert res.iris_refined is True
+    assert 0.35 <= res.measurement.pupil_rel_pos <= 0.48
+    assert res.head_pose is not None and abs(res.head_pose.yaw_deg) < 3.0
+
+
 def test_left_eye_sideways_pose_gating_signs(monkeypatch: pytest.MonkeyPatch) -> None:
     """Left-eye sideways gating expects negative yaw and skips positive wrong-way turns."""
     rgb = load_image_rgb(STRAIGHT_REF)
     with RightEyeDetector(allow_download=False) as detector:
-        # Remember: detect_rgb mirrors work_rgb for eye='left', so _detect_coarse_landmarks
+        # detect_rgb mirrors work_rgb for eye='left', so _detect_coarse_landmarks(..., eye='right')
         # sees the mirrored pose (-anatomical_yaw). Returning yaw_deg=-35 in mirrored space
         # corresponds to anatomical yaw +35 (wrong way for left eye!).
         monkeypatch.setattr(
             detector,
             "_detect_coarse_landmarks",
-            lambda _rgb: (
+            lambda _rgb, *, eye="right": (
                 Point2D(100.0, 100.0),
                 Point2D(146.0, 100.0),
                 Point2D(123.0, 100.0),
@@ -697,7 +745,7 @@ def test_left_eye_sideways_pose_gating_signs(monkeypatch: pytest.MonkeyPatch) ->
         monkeypatch.setattr(
             detector,
             "_detect_coarse_landmarks",
-            lambda _rgb: (
+            lambda _rgb, *, eye="right": (
                 Point2D(100.0, 100.0),
                 Point2D(220.0, 100.0),
                 Point2D(160.0, 100.0),
@@ -710,6 +758,66 @@ def test_left_eye_sideways_pose_gating_signs(monkeypatch: pytest.MonkeyPatch) ->
             detector.detect_rgb(rgb, mode="sideways", eye="left", min_yaw_deg=25.0)
         assert under_exc.value.head_pose is not None
         assert under_exc.value.head_pose.yaw_deg == pytest.approx(-24.9)
+
+
+def test_sideways_min_rays_skips_ambiguous_partial_hits_but_keeps_buried_zero(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ambiguous 2..4 ray hits skip with rays_used; 0-1 rays stay ok=0.00; min_rays=0 disables."""
+    import eye_duction.detector as det_mod
+    from eye_duction.detector import EquatorRaySpan, SidewaysDetectionDetails
+    from eye_duction.geometry import compute_sideways_measurement
+
+    rgb = load_image_rgb(STRAIGHT_REF)
+
+    def _fake_details(valid_count: int) -> SidewaysDetectionDetails:
+        spans = tuple(
+            EquatorRaySpan(
+                y_offset_px=float(i),
+                start_s_px=25.0 if i < valid_count else 0.0,
+                end_s_px=29.0 if i < valid_count else 0.0,
+                valid=i < valid_count,
+            )
+            for i in range(9)
+        )
+        gap_px = 4.0 if valid_count >= 3 else 0.0
+        return SidewaysDetectionDetails(
+            measurement=compute_sideways_measurement(
+                gap_px=gap_px, iris_radius_px=25.0, valid_rays=valid_count, total_rays=9
+            ),
+            ray_spans=spans,
+            axis_u=(1.0, 0.0),
+            axis_n=(0.0, 1.0),
+        )
+
+    with RightEyeDetector(allow_download=False) as detector:
+        # 1/9 rays -> cleanly buried 0.00 (NEVER skipped even with min_rays=5!)
+        monkeypatch.setattr(
+            det_mod, "_measure_two_valley_conjunctiva", lambda **_kw: _fake_details(1)
+        )
+        buried = detector.detect_rgb(rgb, mode="sideways", min_rays=5)
+        assert buried.sideways is not None
+        assert buried.sideways.measurement.score == 0.0
+        assert buried.sideways.measurement.valid_rays == 1
+
+        # 3/9 rays -> ambiguous -> PoseSkippedError with rays_used=3
+        monkeypatch.setattr(
+            det_mod, "_measure_two_valley_conjunctiva", lambda **_kw: _fake_details(3)
+        )
+        with pytest.raises(PoseSkippedError, match="low equator-ray consensus") as skip_exc:
+            detector.detect_rgb(rgb, mode="sideways", min_rays=5)
+        assert skip_exc.value.rays_used == 3
+
+        # min_rays=0 disables ray skipping
+        kept = detector.detect_rgb(rgb, mode="sideways", min_rays=0)
+        assert kept.sideways is not None and kept.sideways.measurement.valid_rays == 3
+
+        # 5/9 rays -> passes default min_rays=5
+        monkeypatch.setattr(
+            det_mod, "_measure_two_valley_conjunctiva", lambda **_kw: _fake_details(5)
+        )
+        ok_res = detector.detect_rgb(rgb, mode="sideways", min_rays=5)
+        assert ok_res.sideways is not None and ok_res.sideways.measurement.valid_rays == 5
 
 
 def test_cli_left_eye_and_mirrored_flag(
@@ -786,6 +894,8 @@ def test_cli_left_eye_and_mirrored_flag(
         mir_rows = list(csv.DictReader(f))
     assert len(mir_rows) == 1
     assert mir_rows[0]["eye"] == "right"
+    assert int(mir_rows[0]["rays_used"]) >= 5
+    assert int(left_rows[0]["rays_used"]) >= 5
     assert float(mir_rows[0]["score"]) == pytest.approx(float(left_rows[0]["score"]), abs=1e-3)
     assert float(mir_rows[0]["head_yaw_deg"]) == pytest.approx(
         -float(left_rows[0]["head_yaw_deg"]), abs=0.2
