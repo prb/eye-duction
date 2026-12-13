@@ -3,16 +3,22 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import numpy as np
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
+from numpy.typing import NDArray
 
 from eye_duction.cli import TimeSeriesRecord, build_parser, write_timeline_plot
-from eye_duction.plotting import format_recovery_summary, plot_timeline
+from eye_duction.plotting import format_clearance_text, format_recovery_summary, plot_timeline
 from eye_duction.recovery import (
+    DEFAULT_HOLDOUT_MIN_SLIP,
+    RecoveryAnalysis,
+    SegmentedRecoveryFit,
     TrendModel,
     fit_gp_trend,
     fit_recovery_analysis,
@@ -457,3 +463,171 @@ def test_write_timeline_plot_with_auto_model(tmp_path: Path) -> None:
     out_png = tmp_path / "timeline_auto.png"
     assert write_timeline_plot(records, out_png, mode="sideways", trend_model="auto")
     assert out_png.is_file() and out_png.stat().st_size > 5_000
+
+
+def test_rolling_backtest_is_cached_and_preserves_custom_gates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """forecast_clearance reuses cached backtest and keeps custom gates on threshold changes."""
+    import eye_duction.recovery as rec_mod
+
+    calls: list[tuple[float, int, float]] = []
+    real_backtest = rec_mod._compute_rolling_backtest
+
+    def _spy_backtest(
+        ordered_ts: Sequence[datetime],
+        xs: NDArray[np.float64],
+        ys: NDArray[np.float64],
+        *,
+        family: rec_mod.RecoveryFamily,
+        turnaround_day: float,
+        threshold: float,
+        min_post_peak: int = rec_mod.DEFAULT_MIN_POST_PEAK,
+        delta_bic: float = rec_mod.DEFAULT_DELTA_BIC,
+    ) -> tuple[float | None, tuple[tuple[datetime, float], ...], bool]:
+        calls.append((threshold, min_post_peak, delta_bic))
+        return real_backtest(
+            ordered_ts,
+            xs,
+            ys,
+            family=family,
+            turnaround_day=turnaround_day,
+            threshold=threshold,
+            min_post_peak=min_post_peak,
+            delta_bic=delta_bic,
+        )
+
+    monkeypatch.setattr(rec_mod, "_compute_rolling_backtest", _spy_backtest)
+
+    days = [float(i) for i in range(12)]
+    scores = [1.5 if d <= 3 else 1.5 * math.exp(-0.22 * (d - 3)) for d in days]
+    ts = _make_ts(days)
+
+    phase, fit, bic_scores = fit_segmented_recovery(
+        ts,
+        scores,
+        family="exp-decay",
+        min_post_peak=4,
+        delta_bic=2.5,
+        clearance_threshold=0.2,
+    )
+    assert phase == "recovering" and fit is not None
+    assert calls == [(0.2, 4, 2.5)]
+
+    # Repeated default-threshold forecasts & summary formatting must hit the cache (0 new calls)
+    fc1 = fit.forecast_clearance()
+    fc2 = fit.forecast_clearance(threshold=0.2)
+    analysis = RecoveryAnalysis(
+        model="exp-decay",
+        phase="recovering",
+        origin=fit.origin,
+        n=fit.n,
+        clearance_threshold=0.2,
+        recovery=fit,
+        bic_scores=bic_scores,
+    )
+    _ = format_recovery_summary(analysis)
+    assert fc1 == fc2
+    assert len(calls) == 1
+
+    # A different threshold recomputes once while preserving custom min_post_peak/delta_bic
+    fc_alt = fit.forecast_clearance(threshold=0.35)
+    assert fc_alt.threshold == 0.35
+    assert calls == [(0.2, 4, 2.5), (0.35, 4, 2.5)]
+
+
+def test_bootstrap_floor_lower_bound_gates_leveling_off() -> None:
+    """leveling_off requires bootstrap 16th percentile of floor >= threshold, not just point c."""
+
+    def _make_floor_fit(
+        boot_params: tuple[tuple[float, float, float, float, float], ...],
+    ) -> SegmentedRecoveryFit:
+        return SegmentedRecoveryFit(
+            family="exp-decay",
+            variant="flat_hinge",
+            origin=_BASE_DT,
+            n=15,
+            turnaround_day=4.0,
+            turnaround_date=_BASE_DT + timedelta(days=4),
+            peak_score=1.4,
+            pre_slope=0.0,
+            decay_rate=0.25,
+            half_life_days=math.log(2.0) / 0.25,
+            half_life_ci=(2.0, 4.0),
+            r_squared=0.9,
+            residual_std=0.1,
+            bic=-30.0,
+            delta_bic_vs_null=12.0,
+            post_peak_count=10,
+            asymptote=0.25,
+            last_day=14.0,
+            slip_rate_per_day=0.0,
+            _boot_params=boot_params,
+            _backtest_threshold=0.2,
+        )
+
+    # Uncertain floor: point estimate 0.25 >= 0.20, but >16% of bootstrap draws sit below 0.20
+    uncertain_boot = tuple((4.0, 1.4, 0.0, 0.25, 0.05 if i < 30 else 0.28) for i in range(100))
+    fit_uncertain = _make_floor_fit(uncertain_boot)
+    fc_unc = fit_uncertain.forecast_clearance(threshold=0.2)
+    assert fc_unc.stability.status == "provisional"
+    assert "uncertain floor" in fc_unc.stability.reason
+    assert fc_unc.projected_days is None
+    assert fc_unc.earliest_days is not None
+    assert fc_unc.latest_days is None
+    assert "uncertain floor" in format_clearance_text(fc_unc, threshold=0.2)
+
+    # Confident floor: bootstrap 16th percentile is >= 0.20 -> leveling_off
+    confident_boot = tuple((4.0, 1.4, 0.0, 0.25, 0.15 if i < 5 else 0.26) for i in range(100))
+    fit_conf = _make_floor_fit(confident_boot)
+    fc_conf = fit_conf.forecast_clearance(threshold=0.2)
+    assert fc_conf.stability.status == "leveling_off"
+    assert fc_conf.earliest_days is None and fc_conf.latest_days is None
+    assert "leveling near 0.25" in format_clearance_text(fc_conf, threshold=0.2)
+
+    # Empty bootstrap fallback: point estimate >= threshold still flags leveling_off
+    fit_no_boot = _make_floor_fit(())
+    assert fit_no_boot.forecast_clearance(threshold=0.2).stability.status == "leveling_off"
+
+
+def test_holdout_bias_requires_positive_slip_to_flag_slipping() -> None:
+    """held_out_all_positive only triggers slipping when slip_rate >= threshold (or unavailable)."""
+
+    def _make_fit(slip_rate: float | None, held_out_all_pos: bool) -> SegmentedRecoveryFit:
+        return SegmentedRecoveryFit(
+            family="exp-decay",
+            variant="flat_hinge",
+            origin=_BASE_DT,
+            n=15,
+            turnaround_day=4.0,
+            turnaround_date=_BASE_DT + timedelta(days=4),
+            peak_score=1.4,
+            pre_slope=0.0,
+            decay_rate=0.20,
+            half_life_days=math.log(2.0) / 0.20,
+            half_life_ci=(2.5, 4.5),
+            r_squared=0.92,
+            residual_std=0.1,
+            bic=-35.0,
+            delta_bic_vs_null=15.0,
+            post_peak_count=10,
+            asymptote=0.0,
+            last_day=14.0,
+            slip_rate_per_day=slip_rate,
+            _boot_params=((4.0, 1.4, 0.0, 0.20, 0.0),) * 20,
+            _backtest_threshold=0.2,
+            _backtest_held_out_all_positive=held_out_all_pos,
+        )
+
+    # Flat or negative slip overrides 3 lucky positive holdout draws -> stays stable
+    assert _make_fit(-0.15, True).forecast_clearance(threshold=0.2).stability.status == "stable"
+    assert _make_fit(0.10, True).forecast_clearance(threshold=0.2).stability.status == "stable"
+
+    # Meaningful positive slip alongside all-positive holdout -> slipping
+    fc_pos = _make_fit(DEFAULT_HOLDOUT_MIN_SLIP + 0.05, True).forecast_clearance(threshold=0.2)
+    assert fc_pos.stability.status == "slipping"
+    assert "recent points above forecast" in fc_pos.stability.reason
+
+    # Unavailable slip rate with all-positive holdout -> conservative slipping
+    fc_none = _make_fit(None, True).forecast_clearance(threshold=0.2)
+    assert fc_none.stability.status == "slipping"

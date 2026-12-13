@@ -108,6 +108,8 @@ def format_clearance_text(
         return f"Projected {target_lbl}: N/A{detail}"
 
     if forecast.projected_date is None:
+        if stab.reason:
+            return f"Projected {target_lbl}: N/A ({stab.reason})"
         return f"Projected {target_lbl}: N/A"
 
     proj_str = _fmt_date(forecast.projected_date, include_year=True)
