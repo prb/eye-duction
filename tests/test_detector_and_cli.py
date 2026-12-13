@@ -372,7 +372,7 @@ def test_sideways_mode_rejects_occluded_or_unrefined_eye(
 
 
 def test_refine_pupil_handles_catchlight_clipped_pupil_and_rejects_lid_streak() -> None:
-    """Catchlight-flattened pupils near mp_iris refine cleanly; horizontal lid streaks do not."""
+    """Catchlight-clipped pupils refine only with upper catchlight; shadows/streaks are rejected."""
     import cv2
 
     from eye_duction.detector import _refine_pupil
@@ -382,17 +382,79 @@ def test_refine_pupil_handles_catchlight_clipped_pupil_and_rejects_lid_streak() 
     mp_iris = Point2D(80.0, 60.0)
     mp_w = 120.0
 
-    # Synthetic iris with a dark pupil clipped slightly horizontally (16x10 -> bw/bh = 1.6)
+    # 1. Synthetic dark pupil clipped horizontally (16x10 -> bw/bh = 1.6) WITH catchlight above
     img_pupil = np.full((120, 160), 115, dtype=np.uint8)
     cv2.ellipse(img_pupil, (80, 62), (8, 5), 0.0, 0.0, 360.0, (12,), -1)
-    res = _refine_pupil(img_pupil, mp_lat, mp_med, mp_iris, mp_w)
+    spec_above = np.zeros((120, 160), dtype=np.uint8)
+    cv2.rectangle(spec_above, (74, 53), (86, 58), (255,), -1)
+
+    res = _refine_pupil(img_pupil, mp_lat, mp_med, mp_iris, mp_w, spec_mask=spec_above)
     assert res is not None
     pup_c, pup_r = res
     assert abs(pup_c.x - 80.0) <= 2.5
     assert abs(pup_c.y - 62.0) <= 2.5
     assert 4.0 <= pup_r <= 10.0
 
-    # Synthetic eye with only a flat upper-eyelid shadow streak away from iris center -> rejected
+    # 2. A 1.7:1 dark shadow streak near the iris center with NO catchlight -> rejected
+    img_near_shadow = np.full((120, 160), 115, dtype=np.uint8)
+    cv2.rectangle(img_near_shadow, (71, 56), (88, 66), (25,), -1)  # ~17x10, high contrast
+    empty_spec = np.zeros((120, 160), dtype=np.uint8)
+    assert (
+        _refine_pupil(img_near_shadow, mp_lat, mp_med, mp_iris, mp_w, spec_mask=empty_spec) is None
+    )
+    assert _refine_pupil(img_near_shadow, mp_lat, mp_med, mp_iris, mp_w) is None
+
+    # 3. Notched blob near iris center WITH catchlight but low contrast (12..18) -> rejected
+    img_low_contrast = np.full((120, 160), 115, dtype=np.uint8)
+    cv2.ellipse(img_low_contrast, (80, 62), (8, 5), 0.0, 0.0, 360.0, (100,), -1)
+    assert (
+        _refine_pupil(img_low_contrast, mp_lat, mp_med, mp_iris, mp_w, spec_mask=spec_above) is None
+    )
+
+    # 4. Flat streak (bw/bh > 1.85) near iris center even WITH catchlight -> rejected
+    img_flat_near = np.full((120, 160), 115, dtype=np.uint8)
+    cv2.rectangle(img_flat_near, (69, 58), (91, 66), (12,), -1)  # ~22x8 -> bw/bh > 2.2
+    assert _refine_pupil(img_flat_near, mp_lat, mp_med, mp_iris, mp_w, spec_mask=spec_above) is None
+
+    # 5. Flat upper-eyelid shadow streak away from iris center -> rejected
     img_streak = np.full((120, 160), 115, dtype=np.uint8)
     cv2.rectangle(img_streak, (35, 36), (110, 41), (12,), -1)
     assert _refine_pupil(img_streak, mp_lat, mp_med, mp_iris, mp_w) is None
+
+
+def test_cli_rejects_daily_stat_with_no_daily(tmp_path: Path) -> None:
+    """Explicitly passing --daily-stat together with --no-daily fails fast with exit code 2."""
+    with pytest.raises(SystemExit) as exc_info:
+        main([str(tmp_path), "--no-daily", "--daily-stat", "median"])
+    assert exc_info.value.code == 2
+
+
+def test_cli_prints_note_when_single_day_has_multiple_shots(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Multiple valid shots on one day print an explicit note explaining why no trend ran."""
+    shutil.copy2(SAMPLE_IMAGE, tmp_path / "Photo on 12-9-26 at 10.50 AM.jpg")
+    shutil.copy2(STRAIGHT_REF, tmp_path / "Photo on 12-9-26 at 10.52 AM.jpg")
+    # Strip EXIF so both use their same-day Photo Booth filename timestamps
+    for p in tmp_path.glob("*.jpg"):
+        img = load_image_rgb(p)
+        from PIL import Image
+
+        Image.fromarray(img).save(p, format="JPEG", quality=95)
+
+    out_csv = tmp_path / "out.csv"
+    rc = main(
+        [
+            str(tmp_path),
+            "--reference-dir",
+            str(FIXTURES_DIR),
+            "--no-overlays",
+            "-o",
+            str(out_csv),
+        ]
+    )
+    assert rc == 0
+    captured = capsys.readouterr().out
+    assert "need >=2 distinct days" in captured
+    assert "--no-daily" in captured

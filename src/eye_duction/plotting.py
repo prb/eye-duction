@@ -337,11 +337,17 @@ def plot_timeline(
     ax.set_xlabel("Date")
     ax.set_title(title, pad=22, fontweight="bold")
 
-    subtitle = (
-        format_trend_summary(trend, confidence=confidence)
-        if include_trend
-        else f"{len(ordered_scores)} measurement(s)"
-    )
+    if not include_trend:
+        subtitle = f"{len(ordered_scores)} measurement(s)"
+    elif (
+        trend is None
+        and raw_points is not None
+        and len(raw_points) >= 2
+        and len(ordered_scores) < 2
+    ):
+        subtitle = "Need >=2 distinct days for daily trend (use --no-daily)"
+    else:
+        subtitle = format_trend_summary(trend, confidence=confidence)
     ax.text(
         0.5,
         1.02,

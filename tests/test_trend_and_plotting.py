@@ -312,8 +312,10 @@ def test_aggregate_by_day_properties(
     ]
     scores = [sc for _, _, sc in entries]
 
-    aggs = aggregate_by_day(timestamps, scores, stat=stat)
-    aggs_rev = aggregate_by_day(list(reversed(timestamps)), list(reversed(scores)), stat=stat)
+    aggs = aggregate_by_day(timestamps, scores, stat=stat, midnight_merge_hours=0.0)
+    aggs_rev = aggregate_by_day(
+        list(reversed(timestamps)), list(reversed(scores)), stat=stat, midnight_merge_hours=0.0
+    )
 
     assert len(aggs) == len(aggs_rev)
     assert sum(a.count for a in aggs) == len(entries)
@@ -401,10 +403,88 @@ def test_daily_aggregation_avoids_pseudoreplication_and_plots_whiskers(tmp_path:
     assert out_plot.is_file() and out_plot.stat().st_size > 5000
 
 
+def test_aggregate_by_day_merges_midnight_sitting_and_separates_next_day() -> None:
+    """A sitting straddling midnight (23:50-00:07) stays one group; a later sitting separates."""
+    base_day = datetime(2026, 12, 8, 23, 50, 0, tzinfo=UTC)
+    timestamps = [
+        base_day,
+        base_day + timedelta(minutes=8),  # 23:58
+        base_day + timedelta(minutes=13),  # 00:03 next day
+        base_day + timedelta(minutes=17),  # 00:07 next day
+        datetime(2026, 12, 9, 18, 0, 0, tzinfo=UTC),  # separate evening sitting on Dec 9
+    ]
+    scores = [1.0, 1.2, 1.4, 1.6, 0.8]
+
+    aggs = aggregate_by_day(timestamps, scores, stat="mean")
+    aggs_rev = aggregate_by_day(list(reversed(timestamps)), list(reversed(scores)), stat="mean")
+    assert aggs == aggs_rev
+    assert len(aggs) == 2
+    assert aggs[0].day == base_day.date()
+    assert aggs[0].count == 4
+    assert math.isclose(aggs[0].value, 1.3, rel_tol=1e-9)
+    assert aggs[1].day == datetime(2026, 12, 9, 18, 0, 0, tzinfo=UTC).date()
+    assert aggs[1].count == 1
+    assert math.isclose(aggs[1].value, 0.8, rel_tol=1e-9)
+
+
+def test_trend_window_filters_raw_timestamps_before_daily_aggregation(tmp_path: Path) -> None:
+    """In daily mode, --trend-window measures back from the latest raw photo before grouping."""
+
+    def _rec(dt: datetime, score: float, idx: int) -> TimeSeriesRecord:
+        return TimeSeriesRecord(
+            timestamp=dt,
+            timestamp_source="filename",
+            filename=f"shot_{idx}.jpg",
+            status="ok",
+            error="",
+            score=score,
+            score_raw=score,
+            pupil_rel_pos=None,
+            conjunctiva_score=score,
+            lateral_sclera_px=5.0,
+            lateral_sclera_ratio=0.1,
+            lateral_sclera_area_ratio=None,
+            eye_width_px=120.0,
+            iris_radius_px=28.0,
+            head_yaw_deg=35.0,
+            head_pitch_deg=0.0,
+            head_roll_deg=0.0,
+            full_face=False,
+            pupil_refined=True,
+            iris_refined=True,
+            lateral_canthus_refined=False,
+            medial_canthus_refined=False,
+            mode="sideways",
+            conjunctiva_gap_mm=1.0,
+        )
+
+    # Latest raw shot is Day 7 20:00 -> 7-day cutoff is Day 0 20:00.
+    # Day 0 18:00 is outside the 7-day raw window even though Day 7's mean is 14:00.
+    recs = [
+        _rec(datetime(2026, 12, 1, 18, 0, tzinfo=UTC), 3.0, 1),
+        _rec(datetime(2026, 12, 4, 12, 0, tzinfo=UTC), 2.0, 2),
+        _rec(datetime(2026, 12, 8, 8, 0, tzinfo=UTC), 1.0, 3),
+        _rec(datetime(2026, 12, 8, 20, 0, tzinfo=UTC), 1.2, 4),
+    ]
+    trend_daily, aggs = _compute_records_trend(recs, trend_window_days=7.0, daily=True)
+    trend_raw, _ = _compute_records_trend(recs, trend_window_days=7.0, daily=False)
+    assert len(aggs) == 3  # full daily summary retains all 3 days
+    assert trend_daily is not None and trend_daily.n == 2  # Day 0 18:00 excluded consistently
+    assert trend_raw is not None and trend_raw.n == 3  # Dec 4 + two Dec 8 shots
+
+    # Single-day multi-shot plot still renders cleanly without raising
+    single_day = recs[2:]
+    out_single = tmp_path / "single_day.png"
+    assert write_timeline_plot(single_day, out_single, daily=True)
+    assert out_single.is_file() and out_single.stat().st_size > 5000
+
+
 def test_aggregate_by_day_validation() -> None:
-    """aggregate_by_day rejects mismatched lengths and non-finite scores."""
+    """aggregate_by_day rejects mismatched lengths, non-finite scores, and negative merge hours."""
     assert aggregate_by_day([], []) == []
     with pytest.raises(ValueError, match="equal length"):
         aggregate_by_day([_BASE_DT], [1.0, 2.0])
     with pytest.raises(ValueError, match="finite"):
         aggregate_by_day([_BASE_DT], [float("nan")])
+    with pytest.raises(ValueError, match="midnight_merge_hours"):
+        aggregate_by_day([_BASE_DT], [1.0], midnight_merge_hours=-1.0)

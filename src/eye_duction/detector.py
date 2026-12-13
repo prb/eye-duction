@@ -149,8 +149,10 @@ def _as_f32(arr: object) -> NDArray[np.float32]:
     return np.asarray(arr, dtype=np.float32)
 
 
-def _inpaint_specular_highlights(roi_bgr: NDArray[np.uint8]) -> NDArray[np.uint8]:
-    """Suppress bright corneal catchlights so pupil/iris boundaries are uninterrupted."""
+def _inpaint_specular_highlights(
+    roi_bgr: NDArray[np.uint8],
+) -> tuple[NDArray[np.uint8], NDArray[np.uint8]]:
+    """Suppress bright corneal catchlights and return `(inpainted_bgr, spec_mask)`."""
     hsv = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2HSV)
     gray = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY)
 
@@ -159,9 +161,9 @@ def _inpaint_specular_highlights(roi_bgr: NDArray[np.uint8]) -> NDArray[np.uint8
     tophat = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, tophat_kernel)
     local_peaks = (tophat > 65).astype(np.uint8) * 255
 
-    spec_mask = cv2.bitwise_or(bright_low_sat, local_peaks)
-    spec_mask = cv2.dilate(spec_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
-    return _as_u8(cv2.inpaint(roi_bgr, spec_mask, 5, cv2.INPAINT_TELEA))
+    spec_mask = _as_u8(cv2.bitwise_or(bright_low_sat, local_peaks))
+    spec_mask = _as_u8(cv2.dilate(spec_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))))
+    return _as_u8(cv2.inpaint(roi_bgr, spec_mask, 5, cv2.INPAINT_TELEA)), spec_mask
 
 
 def _refine_pupil(
@@ -170,6 +172,8 @@ def _refine_pupil(
     mp_med_roi: Point2D,
     mp_iris_roi: Point2D,
     mp_eye_width: float,
+    *,
+    spec_mask: NDArray[np.uint8] | None = None,
 ) -> tuple[Point2D, float] | None:
     """Locate the dark pupil inside the eye opening (handles circular & foreshortened gaze)."""
     rh, rw = gray_clean.shape[:2]
@@ -184,6 +188,8 @@ def _refine_pupil(
 
     blurred = cv2.GaussianBlur(gray_clean, (5, 5), 1.0)
     patch = blurred[py0:py1, px0:px1]
+    ph, pw = patch.shape[:2]
+    spec_patch = (spec_mask[py0:py1, px0:px1] > 0) if spec_mask is not None else None
     min_val = float(np.percentile(patch, 1.5))
 
     open_k = max(3, round(mp_eye_width * 0.025) | 1)
@@ -202,6 +208,8 @@ def _refine_pupil(
 
         for lbl in range(1, num_labels):
             area = float(stats[lbl, cv2.CC_STAT_AREA])
+            left = int(stats[lbl, cv2.CC_STAT_LEFT])
+            top = int(stats[lbl, cv2.CC_STAT_TOP])
             bw = float(stats[lbl, cv2.CC_STAT_WIDTH])
             bh = float(stats[lbl, cv2.CC_STAT_HEIGHT])
             r_est = math.sqrt(area / math.pi)
@@ -212,17 +220,26 @@ def _refine_pupil(
             dist = math.hypot((px0 + cx_c) - mp_iris_roi.x, (py0 + cy_c) - mp_iris_roi.y)
             near_iris = dist <= mp_eye_width * 0.15
 
+            # Only relax horizontal/circularity limits when the candidate sits near the
+            # MediaPipe iris center AND an inpainted specular catchlight clips its upper
+            # region; this prevents dark eyelid/lash shadows near the iris from passing.
+            catchlight_clipped = False
+            if near_iris and spec_patch is not None:
+                uy0 = max(0, top - 3)
+                uy1 = min(ph, top + max(3, int(bh * 0.65) + 1))
+                ux0 = max(0, left - 2)
+                ux1 = min(pw, left + int(bw) + 2)
+                catchlight_clipped = bool(np.any(spec_patch[uy0:uy1, ux0:ux1]))
+
             # Reject flat horizontal lid-shadow streaks; allow vertically elongated ellipses
-            # caused by horizontal foreshortening at extreme lateral gaze. Near the MediaPipe
-            # iris center, allow slightly wider/notched blobs when a horizontal screen
-            # catchlight clips the upper portion of a constricted pupil.
-            max_w_over_h = 1.85 if near_iris else 1.45
+            # caused by horizontal foreshortening at extreme lateral gaze.
+            max_w_over_h = 1.85 if catchlight_clipped else 1.45
             if bw > bh * max_w_over_h:
                 continue
             aspect = min(bw, bh) / max(bw, bh)
             if aspect < 0.40:
                 continue
-            if int(stats[lbl, cv2.CC_STAT_TOP]) <= 1:
+            if top <= 1:
                 continue
 
             comp_mask = (labels == lbl).astype(np.uint8)
@@ -233,7 +250,7 @@ def _refine_pupil(
             if perim <= 0.0:
                 continue
             circularity = (4.0 * math.pi * area) / (perim * perim)
-            min_circ = 0.30 if near_iris else 0.45
+            min_circ = 0.30 if catchlight_clipped else 0.45
             if circularity < min_circ:
                 continue
 
@@ -247,7 +264,8 @@ def _refine_pupil(
             mean_in = float(patch[labels == lbl].mean())
             mean_out = float(patch[ring].mean())
             contrast = mean_out - mean_in
-            min_contrast = 18.0 if (near_iris and (bw > bh * 1.45 or circularity < 0.45)) else 12.0
+            used_relaxed = catchlight_clipped and (bw > bh * 1.45 or circularity < 0.45)
+            min_contrast = 18.0 if used_relaxed else 12.0
             if contrast < min_contrast:
                 continue
 
@@ -812,7 +830,7 @@ class RightEyeDetector:
         y1 = min(h, int(cy + mp_eye_width * 0.6))
 
         roi_bgr = _as_u8(cv2.cvtColor(rgb[y0:y1, x0:x1], cv2.COLOR_RGB2BGR))
-        roi_clean = _inpaint_specular_highlights(roi_bgr)
+        roi_clean, spec_mask = _inpaint_specular_highlights(roi_bgr)
         gray_clean = _as_u8(cv2.cvtColor(roi_clean, cv2.COLOR_BGR2GRAY))
         red_clean = roi_clean[:, :, 2]
 
@@ -820,7 +838,14 @@ class RightEyeDetector:
         mp_med_roi = Point2D(mp_med.x - x0, mp_med.y - y0)
         mp_iris_roi = Point2D(mp_iris.x - x0, mp_iris.y - y0)
 
-        pupil_res = _refine_pupil(gray_clean, mp_lat_roi, mp_med_roi, mp_iris_roi, mp_eye_width)
+        pupil_res = _refine_pupil(
+            gray_clean,
+            mp_lat_roi,
+            mp_med_roi,
+            mp_iris_roi,
+            mp_eye_width,
+            spec_mask=spec_mask,
+        )
         if pupil_res is not None:
             pupil_roi, pupil_r = pupil_res
             pupil_refined = True
