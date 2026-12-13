@@ -7,8 +7,10 @@ import os
 os.environ.setdefault("MPLCONFIGDIR", "/tmp/eye-duction-mpl")
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 
@@ -24,6 +26,17 @@ from eye_duction.trend import LinearTrend, ZeroCrossingForecast, fit_linear_tren
 DEFAULT_FORECAST_DAYS = 5.0
 INNER_CONFIDENCE = 0.68
 _SECONDS_PER_DAY = 86_400.0
+
+
+@dataclass(frozen=True)
+class PosePoint:
+    """Head-pose sample for a single photo rendered on the timeline / pose panel."""
+
+    timestamp: datetime
+    yaw_deg: float
+    pitch_deg: float | None = None
+    skipped: bool = False
+    score: float | None = None
 
 
 def _fmt_date(dt: datetime, *, include_year: bool = True) -> str:
@@ -217,14 +230,22 @@ def plot_timeline(
     raw_points: Sequence[tuple[datetime, float]] | None = None,
     spread_bars: Sequence[tuple[float, float]] | None = None,
     point_label: str = "Measurements",
+    pose_points: Sequence[PosePoint] | None = None,
+    show_pose_panel: bool = False,
+    min_yaw_deg: float | None = None,
+    max_pitch_deg: float | None = None,
+    eye: Literal["right", "left"] = "right",
 ) -> LinearTrend | None:
-    """Render the time-series plot with linear or recovery trend curve and uncertainty bands.
+    """Render the time-series plot with linear or recovery trend, uncertainty bands, and pose panel.
 
     The x-axis uses true elapsed calendar days tightly cropped to the observed data plus
     `forecast_days` to the right. Projected crossing / clearance dates and confidence
     intervals are shown as a subtitle label rather than stretching the plot.
     When daily aggregation is active, `raw_points` draws individual photos as translucent
     dots and `spread_bars` draws per-day `(min, max)` whiskers around the daily markers.
+    When `show_pose_panel` is True and `pose_points` is non-empty, individual accepted shots
+    are colored by head yaw and a shared-x companion panel underneath displays yaw, pitch,
+    the accepted yaw band, and skipped photos as hollow markers.
     """
     if len(timestamps) != len(scores):
         raise ValueError("timestamps and scores must have equal length")
@@ -243,6 +264,9 @@ def plot_timeline(
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
+    from matplotlib.cm import ScalarMappable
+    from matplotlib.colors import Normalize
+    from matplotlib.gridspec import GridSpec
     from matplotlib.ticker import FuncFormatter, MaxNLocator
 
     indices = sorted(range(len(timestamps)), key=lambda i: timestamps[i].timestamp())
@@ -290,7 +314,52 @@ def plot_timeline(
                     trend_window_days=trend_window_days,
                 )
 
-    fig, ax = plt.subplots(figsize=(9, 5.2), dpi=150)
+    has_pose_panel = bool(show_pose_panel and pose_points)
+    accepted_pose = (
+        [p for p in pose_points if not p.skipped and p.score is not None]
+        if (has_pose_panel and pose_points is not None)
+        else []
+    )
+    use_yaw_colorbar = bool(accepted_pose)
+    yaw_norm: Normalize | None = None
+    if use_yaw_colorbar:
+        acc_yaws = [p.yaw_deg for p in accepted_pose]
+        y_lo = min(acc_yaws)
+        y_hi = max(acc_yaws)
+        if min_yaw_deg is not None and min_yaw_deg > 0.0:
+            if eye == "left":
+                y_hi = max(y_hi, -min_yaw_deg)
+            else:
+                y_lo = min(y_lo, min_yaw_deg)
+        if y_hi - y_lo < 2.0:
+            mid = 0.5 * (y_lo + y_hi)
+            y_lo, y_hi = mid - 1.0, mid + 1.0
+        yaw_norm = Normalize(vmin=y_lo, vmax=y_hi)
+
+    if has_pose_panel:
+        fig = plt.figure(figsize=(9.4, 6.8), dpi=150)
+        if use_yaw_colorbar:
+            gs = GridSpec(
+                2,
+                2,
+                figure=fig,
+                height_ratios=[3.0, 1.25],
+                width_ratios=[1.0, 0.028],
+                hspace=0.12,
+                wspace=0.035,
+            )
+            ax = fig.add_subplot(gs[0, 0])
+            cax = fig.add_subplot(gs[0, 1])
+            ax_pose = fig.add_subplot(gs[1, 0], sharex=ax)
+        else:
+            gs = GridSpec(2, 1, figure=fig, height_ratios=[3.0, 1.25], hspace=0.12)
+            ax = fig.add_subplot(gs[0, 0])
+            cax = None
+            ax_pose = fig.add_subplot(gs[1, 0], sharex=ax)
+    else:
+        fig, ax = plt.subplots(figsize=(9, 5.2), dpi=150)
+        cax = None
+        ax_pose = None
 
     # Subtle target line at 0.0
     ax.axhline(0.0, color="#2e7d32", linestyle=":", linewidth=1.2, alpha=0.65, zorder=1)
@@ -630,24 +699,99 @@ def plot_timeline(
                 zorder=1,
             )
 
-    # Optional individual shots (translucent) and per-day min-max whiskers
+    # Build per-shot yaw lookup (preserving duplicates) so top-panel points match raw_points
+    # or primary measurements without duplicating or dropping unposed ok shots.
+    pose_yaws_by_key: dict[tuple[float, float], list[float]] = {}
+    for p in accepted_pose:
+        if p.score is not None:
+            key = (round(p.timestamp.timestamp(), 6), round(float(p.score), 6))
+            pose_yaws_by_key.setdefault(key, []).append(p.yaw_deg)
+
+    def _pop_yaw(ts: datetime, score_val: float) -> float | None:
+        key = (round(ts.timestamp(), 6), round(float(score_val), 6))
+        bucket = pose_yaws_by_key.get(key)
+        if bucket:
+            return bucket.pop(0)
+        return None
+
+    # Optional individual shots (multi-shot days only; never duplicate single-shot day markers)
     min_raw_day = 0.0
     max_raw_day = max_obs_day
     if raw_points:
-        raw_days = [(t.timestamp() - origin_sec) / _SECONDS_PER_DAY for t, _ in raw_points]
-        raw_ys = [float(s) for _, s in raw_points]
-        min_raw_day = min(0.0, min(raw_days))
-        max_raw_day = max(max_obs_day, max(raw_days))
-        ax.scatter(
-            raw_days,
-            raw_ys,
-            color="#42a5f5",
-            alpha=0.45,
-            edgecolors="none",
-            s=26,
-            label="Individual shots",
-            zorder=4,
-        )
+        single_shot_keys: set[tuple[float, float]] = set()
+        for idx, (ts_d, sc_d) in enumerate(zip(ordered_ts, ordered_scores, strict=True)):
+            is_single = False
+            if ordered_counts is not None:
+                is_single = ordered_counts[idx] <= 1
+            elif ordered_spreads is not None:
+                lo_s, hi_s = ordered_spreads[idx]
+                is_single = (hi_s - lo_s) <= 1e-9
+            if is_single:
+                single_shot_keys.add((round(ts_d.timestamp(), 6), round(sc_d, 6)))
+
+        multi_raw = [
+            (t, float(s))
+            for t, s in raw_points
+            if (round(t.timestamp(), 6), round(float(s), 6)) not in single_shot_keys
+        ]
+        all_raw_days = [(t.timestamp() - origin_sec) / _SECONDS_PER_DAY for t, _ in raw_points]
+        min_raw_day = min(0.0, min(all_raw_days))
+        max_raw_day = max(max_obs_day, max(all_raw_days))
+
+        if multi_raw:
+            if use_yaw_colorbar and yaw_norm is not None:
+                posed_days: list[float] = []
+                posed_ys: list[float] = []
+                posed_yaws: list[float] = []
+                unposed_days: list[float] = []
+                unposed_ys: list[float] = []
+                for t_r, s_r in multi_raw:
+                    d_r = (t_r.timestamp() - origin_sec) / _SECONDS_PER_DAY
+                    yaw_val = _pop_yaw(t_r, s_r)
+                    if yaw_val is not None:
+                        posed_days.append(d_r)
+                        posed_ys.append(s_r)
+                        posed_yaws.append(yaw_val)
+                    else:
+                        unposed_days.append(d_r)
+                        unposed_ys.append(s_r)
+                if posed_days:
+                    ax.scatter(
+                        posed_days,
+                        posed_ys,
+                        c=posed_yaws,
+                        cmap="viridis",
+                        norm=yaw_norm,
+                        alpha=0.88,
+                        edgecolors="#222222",
+                        linewidths=0.45,
+                        s=36,
+                        label="Individual shots (yaw)",
+                        zorder=5,
+                    )
+                if unposed_days:
+                    ax.scatter(
+                        unposed_days,
+                        unposed_ys,
+                        color="#78909c",
+                        alpha=0.65,
+                        edgecolors="#37474f",
+                        linewidths=0.4,
+                        s=30,
+                        label="Individual shots (no pose)" if posed_days else "Individual shots",
+                        zorder=4,
+                    )
+            else:
+                ax.scatter(
+                    [(t.timestamp() - origin_sec) / _SECONDS_PER_DAY for t, _ in multi_raw],
+                    [s for _, s in multi_raw],
+                    color="#42a5f5",
+                    alpha=0.45,
+                    edgecolors="none",
+                    s=26,
+                    label="Individual shots",
+                    zorder=4,
+                )
 
     if ordered_spreads is not None:
         bar_xs: list[float] = []
@@ -683,31 +827,80 @@ def plot_timeline(
             alpha=0.45,
             zorder=5,
         )
-    ax.scatter(
-        obs_days,
-        ordered_scores,
-        color="#0d47a1",
-        edgecolors="white",
-        linewidths=0.8,
-        s=46,
-        label=point_label,
-        zorder=6,
-    )
+    if not raw_points and use_yaw_colorbar and yaw_norm is not None:
+        # Individual-photo series (--no-daily or all single-shot days): color primary markers by yaw
+        prim_posed_x: list[float] = []
+        prim_posed_y: list[float] = []
+        prim_posed_yaw: list[float] = []
+        prim_unposed_x: list[float] = []
+        prim_unposed_y: list[float] = []
+        for x_d, ts_d, sc_d in zip(obs_days, ordered_ts, ordered_scores, strict=True):
+            yaw_val = _pop_yaw(ts_d, sc_d)
+            if yaw_val is not None:
+                prim_posed_x.append(x_d)
+                prim_posed_y.append(sc_d)
+                prim_posed_yaw.append(yaw_val)
+            else:
+                prim_unposed_x.append(x_d)
+                prim_unposed_y.append(sc_d)
+        if prim_posed_x:
+            ax.scatter(
+                prim_posed_x,
+                prim_posed_y,
+                c=prim_posed_yaw,
+                cmap="viridis",
+                norm=yaw_norm,
+                edgecolors="#222222",
+                linewidths=0.6,
+                s=46,
+                label=f"{point_label} (yaw)",
+                zorder=6,
+            )
+        if prim_unposed_x:
+            ax.scatter(
+                prim_unposed_x,
+                prim_unposed_y,
+                color="#78909c",
+                edgecolors="white",
+                linewidths=0.8,
+                s=46,
+                label=f"{point_label} (no pose)" if prim_posed_x else point_label,
+                zorder=6,
+            )
+    else:
+        ax.scatter(
+            obs_days,
+            ordered_scores,
+            color="#0d47a1",
+            edgecolors="white",
+            linewidths=0.8,
+            s=46,
+            label=point_label,
+            zorder=6,
+        )
+
+    if cax is not None and yaw_norm is not None:
+        sm = ScalarMappable(norm=yaw_norm, cmap="viridis")
+        sm.set_array([])
+        cbar = fig.colorbar(sm, cax=cax)
+        cbar.set_label("Head yaw (deg)", fontsize=8.5)
+        cbar.ax.tick_params(labelsize=8.0)
 
     # Tightly cropped x-axis around observed span + short forecast window
     if max_obs_day <= 1e-6:
-        ax.set_xlim(min(-1.0, min_raw_day - 0.35), max(1.0, forecast_days, max_raw_day + 0.35))
+        x_left = min(-1.0, min_raw_day - 0.35)
+        x_right = max(1.0, forecast_days, max_raw_day + 0.35)
     else:
         left_pad = max(0.35, max_obs_day * 0.05)
-        right_end = max(
+        x_left = min(0.0, min_raw_day) - left_pad
+        x_right = max(
             max_raw_day + 0.25,
             max_obs_day + (forecast_days if has_plotted_curve else max(0.35, max_obs_day * 0.05)),
         )
-        ax.set_xlim(min(0.0, min_raw_day) - left_pad, right_end)
+    ax.set_xlim(x_left, x_right)
 
     ax.set_ylim(-0.2, 4.2)
     ax.set_yticks([0, 1, 2, 3, 4])
-    ax.xaxis.set_major_locator(MaxNLocator(nbins=7, integer=False))
 
     span_days = max_obs_day + (forecast_days if has_plotted_curve else 0.0)
     date_fmt = "%b %d\n%Y" if span_days > 120.0 else "%b %d"
@@ -716,10 +909,8 @@ def plot_timeline(
         dt = plot_origin + timedelta(days=val)
         return dt.strftime(date_fmt)
 
-    ax.xaxis.set_major_formatter(FuncFormatter(_tick_label))
-
-    ax.set_ylabel("Right Eye Duction Score (0 = buried, 4 = straight)")
-    ax.set_xlabel("Date")
+    eye_label = "Left Eye" if eye == "left" else "Right Eye"
+    ax.set_ylabel(f"{eye_label} Duction Score (0 = buried, 4 = straight)")
     ax.set_title(title, pad=22, fontweight="bold")
 
     if not include_trend:
@@ -749,8 +940,185 @@ def plot_timeline(
     )
 
     ax.grid(True, linestyle="--", alpha=0.35)
-    ax.legend(loc="upper right", frameon=True, framealpha=0.9, fontsize=8.5)
-    fig.tight_layout()
+    handles, _ = ax.get_legend_handles_labels()
+    ax.legend(
+        loc="upper right",
+        frameon=True,
+        framealpha=0.9,
+        fontsize=7.6 if len(handles) >= 6 else 8.5,
+        ncol=2 if len(handles) >= 7 else 1,
+    )
+
+    if ax_pose is not None and pose_points is not None:
+        ax.tick_params(labelbottom=False)
+        ax_pose.xaxis.set_major_locator(MaxNLocator(nbins=7, integer=False))
+        ax_pose.xaxis.set_major_formatter(FuncFormatter(_tick_label))
+        ax_pose.set_xlabel("Date")
+        ax_pose.set_ylabel("Pose (deg)")
+
+        # Only include pose points inside the active timeline window so old skipped photos
+        # do not distort the shared calendar axis or y-limits.
+        in_window = [
+            (
+                (p.timestamp.timestamp() - origin_sec) / _SECONDS_PER_DAY,
+                p,
+            )
+            for p in pose_points
+        ]
+        visible = [(d, p) for d, p in in_window if x_left <= d <= x_right]
+
+        acc_vis = [(d, p) for d, p in visible if not p.skipped]
+        skip_vis = [(d, p) for d, p in visible if p.skipped]
+
+        pose_vals: list[float] = [0.0]
+        if min_yaw_deg is not None and min_yaw_deg > 0.0:
+            pose_vals.append(-min_yaw_deg if eye == "left" else min_yaw_deg)
+        for _, p in visible:
+            pose_vals.append(p.yaw_deg)
+            if p.pitch_deg is not None:
+                pose_vals.append(p.pitch_deg)
+        p_lo = min(pose_vals) - 6.0
+        p_hi = max(pose_vals) + 6.0
+        if min_yaw_deg is not None and min_yaw_deg > 0.0:
+            if eye == "left":
+                p_lo = min(p_lo, -min_yaw_deg - 15.0)
+            else:
+                p_hi = max(p_hi, min_yaw_deg + 15.0)
+        ax_pose.set_ylim(p_lo, p_hi)
+
+        ax_pose.axhline(0.0, color="#888888", linestyle=":", linewidth=0.8, alpha=0.6, zorder=1)
+        if min_yaw_deg is not None and min_yaw_deg > 0.0:
+            if eye == "left":
+                band_lo, band_hi = p_lo, -min_yaw_deg
+                thresh_line = -min_yaw_deg
+                band_lbl = f"Accepted yaw (<=-{min_yaw_deg:g} deg)"
+            else:
+                band_lo, band_hi = min_yaw_deg, p_hi
+                thresh_line = min_yaw_deg
+                band_lbl = f"Accepted yaw (>={min_yaw_deg:g} deg)"
+            ax_pose.axhspan(
+                band_lo,
+                band_hi,
+                color="#2e7d32",
+                alpha=0.10,
+                label=band_lbl,
+                zorder=1,
+            )
+            ax_pose.axhline(
+                thresh_line,
+                color="#2e7d32",
+                linestyle="--",
+                linewidth=0.9,
+                alpha=0.55,
+                zorder=2,
+            )
+        if max_pitch_deg is not None and max_pitch_deg > 0.0:
+            ax_pose.axhline(
+                max_pitch_deg,
+                color="#ef6c00",
+                linestyle=":",
+                linewidth=0.75,
+                alpha=0.35,
+                zorder=1,
+            )
+            ax_pose.axhline(
+                -max_pitch_deg,
+                color="#ef6c00",
+                linestyle=":",
+                linewidth=0.75,
+                alpha=0.35,
+                zorder=1,
+            )
+        if has_plotted_curve and forecast_days > 0.0:
+            ax_pose.axvline(
+                max_obs_day,
+                color="#666666",
+                linestyle="--",
+                linewidth=0.9,
+                alpha=0.55,
+                zorder=1,
+            )
+
+        if acc_vis:
+            acc_d = [d for d, _ in acc_vis]
+            acc_y = [p.yaw_deg for _, p in acc_vis]
+            if yaw_norm is not None:
+                ax_pose.scatter(
+                    acc_d,
+                    acc_y,
+                    c=acc_y,
+                    cmap="viridis",
+                    norm=yaw_norm,
+                    edgecolors="#222222",
+                    linewidths=0.45,
+                    s=34,
+                    label="Yaw (accepted)",
+                    zorder=4,
+                )
+            else:
+                ax_pose.scatter(
+                    acc_d,
+                    acc_y,
+                    color="#1565c0",
+                    s=32,
+                    label="Yaw (accepted)",
+                    zorder=4,
+                )
+            acc_p_pairs = [(d, p.pitch_deg) for d, p in acc_vis if p.pitch_deg is not None]
+            if acc_p_pairs:
+                ax_pose.scatter(
+                    [d for d, _ in acc_p_pairs],
+                    [pv for _, pv in acc_p_pairs],
+                    color="#ef6c00",
+                    marker="^",
+                    s=20,
+                    alpha=0.82,
+                    label="Pitch (accepted)",
+                    zorder=3,
+                )
+
+        if skip_vis:
+            ax_pose.scatter(
+                [d for d, _ in skip_vis],
+                [p.yaw_deg for _, p in skip_vis],
+                facecolors="none",
+                edgecolors="#616161",
+                linewidths=1.2,
+                s=34,
+                label="Yaw (skipped)",
+                zorder=4,
+            )
+            skip_p_pairs = [(d, p.pitch_deg) for d, p in skip_vis if p.pitch_deg is not None]
+            if skip_p_pairs:
+                ax_pose.scatter(
+                    [d for d, _ in skip_p_pairs],
+                    [pv for _, pv in skip_p_pairs],
+                    facecolors="none",
+                    edgecolors="#ef6c00",
+                    marker="^",
+                    linewidths=0.9,
+                    s=18,
+                    alpha=0.65,
+                    label="Pitch (skipped)",
+                    zorder=3,
+                )
+
+        ax_pose.grid(True, linestyle="--", alpha=0.35)
+        ax_pose.legend(
+            loc="lower right",
+            frameon=True,
+            framealpha=0.9,
+            fontsize=7.2,
+            ncol=3,
+        )
+        fig.subplots_adjust(
+            left=0.08, right=0.90 if cax is not None else 0.97, top=0.90, bottom=0.09
+        )
+    else:
+        ax.xaxis.set_major_locator(MaxNLocator(nbins=7, integer=False))
+        ax.xaxis.set_major_formatter(FuncFormatter(_tick_label))
+        ax.set_xlabel("Date")
+        fig.tight_layout()
 
     plot_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(plot_path)

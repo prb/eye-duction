@@ -7,7 +7,9 @@ import os
 os.environ.setdefault("MPLCONFIGDIR", "/tmp/eye-duction-mpl")
 
 import argparse
+import contextlib
 import csv
+import hashlib
 import math
 import sys
 from collections.abc import Sequence
@@ -18,9 +20,13 @@ from pathlib import Path
 import cv2
 
 from eye_duction.detector import (
+    DEFAULT_SIDEWAYS_MAX_PITCH_DEG,
+    DEFAULT_SIDEWAYS_MIN_YAW_DEG,
     DetectionError,
     EyeDetectionResult,
+    MeasuredEye,
     MeasurementMode,
+    PoseSkippedError,
     RightEyeDetector,
     calibrate_from_references,
     load_image_rgb,
@@ -40,6 +46,7 @@ from eye_duction.metadata import (
 )
 from eye_duction.plotting import (
     DEFAULT_FORECAST_DAYS,
+    PosePoint,
     format_recovery_summary,
     format_trend_summary,
     plot_timeline,
@@ -86,6 +93,7 @@ class TimeSeriesRecord:
     lateral_canthus_refined: bool | None
     medial_canthus_refined: bool | None
     mode: MeasurementMode = "axial"
+    eye: MeasuredEye = "right"
     conjunctiva_gap_mm: float | None = None
 
 
@@ -112,6 +120,7 @@ CSV_COLUMNS: tuple[str, ...] = (
     "lateral_canthus_refined",
     "medial_canthus_refined",
     "mode",
+    "eye",
     "conjunctiva_gap_mm",
     "error",
 )
@@ -167,33 +176,141 @@ def resolve_reference_paths(
     return resolved_straight, resolved_other
 
 
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65_536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _exclude_reference_files(
+    image_paths: Sequence[Path],
+    *,
+    straight_ref_path: Path | None,
+    other_eye_ref_path: Path | None,
+) -> tuple[list[Path], list[Path]]:
+    """Exclude input files matching a calibration reference by resolved path or content hash.
+
+    Returns `(kept_paths, excluded_paths)`. Compares byte sizes before hashing so non-matching
+    images are not read twice, and catches `OSError` around stat/hash so unreadable or
+    removed files fall through to the per-file error handler instead of aborting the batch.
+    """
+    ref_paths: set[Path] = set()
+    ref_sizes: set[int] = set()
+    ref_files: list[Path] = []
+    for ref in (straight_ref_path, other_eye_ref_path):
+        if ref is None:
+            continue
+        try:
+            if not ref.is_file():
+                continue
+            resolved = ref.resolve()
+            size = resolved.stat().st_size
+        except OSError:
+            continue
+        ref_paths.add(resolved)
+        ref_sizes.add(size)
+        ref_files.append(resolved)
+    if not ref_paths:
+        return list(image_paths), []
+
+    ref_hashes: set[str] | None = None
+    kept: list[Path] = []
+    excluded: list[Path] = []
+    for path in image_paths:
+        try:
+            resolved_path = path.resolve()
+        except OSError:
+            kept.append(path)
+            continue
+        if resolved_path in ref_paths:
+            excluded.append(path)
+            continue
+        try:
+            file_size = resolved_path.stat().st_size
+        except OSError:
+            kept.append(path)
+            continue
+        if file_size in ref_sizes:
+            if ref_hashes is None:
+                ref_hashes = set()
+                for rf in ref_files:
+                    with contextlib.suppress(OSError):
+                        ref_hashes.add(_sha256_file(rf))
+            try:
+                if _sha256_file(resolved_path) in ref_hashes:
+                    excluded.append(path)
+                    continue
+            except OSError:
+                kept.append(path)
+                continue
+        kept.append(path)
+    return kept, excluded
+
+
 def process_directory(
     input_dir: Path,
     *,
     model_path: Path | None = None,
     overlay_dir: Path | None = None,
     mode: MeasurementMode = "axial",
+    eye: MeasuredEye = "right",
     straight_ahead_ratio: float = DEFAULT_STRAIGHT_AHEAD_RATIO,
     buried_pupil_ratio: float | None = None,
     straight_gap_over_2r: float | None = None,
     straight_ref_path: Path | None = None,
     other_eye_ref_path: Path | None = None,
     max_yaw_deg: float | None = None,
+    min_yaw_deg: float | None = None,
+    max_pitch_deg: float | None = None,
     mirrored: bool = False,
+    excluded_refs: list[Path] | None = None,
 ) -> tuple[list[TimeSeriesRecord], Calibration]:
     """Process all supported images in input_dir sorted chronologically."""
+    if eye not in ("right", "left"):
+        raise ValueError(f"eye must be 'right' or 'left', got {eye!r}")
     if max_yaw_deg is not None and (not math.isfinite(max_yaw_deg) or max_yaw_deg <= 0.0):
         raise ValueError("max_yaw_deg must be positive")
     if mode == "sideways" and max_yaw_deg is not None:
         raise ValueError("max_yaw_deg is only supported in axial mode")
+    if mode == "axial" and (min_yaw_deg is not None or max_pitch_deg is not None):
+        raise ValueError("min_yaw_deg and max_pitch_deg are only supported in sideways mode")
+    if min_yaw_deg is not None and (not math.isfinite(min_yaw_deg) or min_yaw_deg < 0.0):
+        raise ValueError("min_yaw_deg must be non-negative")
+    if max_pitch_deg is not None and (not math.isfinite(max_pitch_deg) or max_pitch_deg < 0.0):
+        raise ValueError("max_pitch_deg must be non-negative")
     if straight_gap_over_2r is not None and (
         not math.isfinite(straight_gap_over_2r) or straight_gap_over_2r <= 0.0
     ):
         raise ValueError("straight_gap_over_2r must be positive")
-    image_paths = list_image_files(input_dir)
-    stamped: list[tuple[Path, CaptureTimestamp]] = [
-        (path, extract_capture_timestamp(path)) for path in image_paths
-    ]
+
+    eff_min_yaw: float | None = None
+    eff_max_pitch: float | None = None
+    if mode == "sideways":
+        eff_min_yaw = DEFAULT_SIDEWAYS_MIN_YAW_DEG if min_yaw_deg is None else min_yaw_deg
+        eff_max_pitch = DEFAULT_SIDEWAYS_MAX_PITCH_DEG if max_pitch_deg is None else max_pitch_deg
+
+    raw_image_paths = list_image_files(input_dir)
+    image_paths, excluded_paths = _exclude_reference_files(
+        raw_image_paths,
+        straight_ref_path=straight_ref_path,
+        other_eye_ref_path=other_eye_ref_path,
+    )
+    if excluded_refs is not None:
+        excluded_refs.extend(excluded_paths)
+    stamped: list[tuple[Path, CaptureTimestamp]] = []
+    for path in image_paths:
+        try:
+            cap_ts = extract_capture_timestamp(path)
+        except OSError:
+            # Keep unreadable/missing files so the per-file processing loop records an error row
+            cap_ts = CaptureTimestamp(
+                timestamp=datetime.now().astimezone(),
+                source="mtime",
+                sequence=0,
+            )
+        stamped.append((path, cap_ts))
     stamped.sort(key=_sort_key)
 
     if overlay_dir is not None:
@@ -211,6 +328,7 @@ def process_directory(
                 other_eye_path=other_eye_ref_path,
                 mirrored=mirrored,
                 mode=mode,
+                eye=eye,
             )
             if straight_gap_over_2r is not None and calibration.straight_gap_over_2r is None:
                 calibration = Calibration(
@@ -230,7 +348,12 @@ def process_directory(
             try:
                 rgb = load_image_rgb(path, mirrored=mirrored)
                 result: EyeDetectionResult = detector.detect_rgb(
-                    rgb, calibration=calibration, mode=mode
+                    rgb,
+                    calibration=calibration,
+                    mode=mode,
+                    eye=eye,
+                    min_yaw_deg=eff_min_yaw,
+                    max_pitch_deg=eff_max_pitch,
                 )
                 meas = result.measurement
                 pose = result.head_pose
@@ -315,7 +438,39 @@ def process_directory(
                         lateral_canthus_refined=result.lateral_canthus_refined,
                         medial_canthus_refined=result.medial_canthus_refined,
                         mode=mode,
+                        eye=eye,
                         conjunctiva_gap_mm=sw_m.est_mm if sw_m is not None else None,
+                    )
+                )
+            except PoseSkippedError as exc:
+                skip_pose = exc.head_pose
+                records.append(
+                    TimeSeriesRecord(
+                        timestamp=cap_ts.timestamp,
+                        timestamp_source=cap_ts.source,
+                        filename=path.name,
+                        status="skipped",
+                        error=exc.reason,
+                        score=None,
+                        score_raw=None,
+                        pupil_rel_pos=None,
+                        conjunctiva_score=None,
+                        lateral_sclera_px=None,
+                        lateral_sclera_ratio=None,
+                        lateral_sclera_area_ratio=None,
+                        eye_width_px=exc.eye_width_px,
+                        iris_radius_px=None,
+                        head_yaw_deg=skip_pose.yaw_deg if skip_pose is not None else None,
+                        head_pitch_deg=skip_pose.pitch_deg if skip_pose is not None else None,
+                        head_roll_deg=skip_pose.roll_deg if skip_pose is not None else None,
+                        full_face=exc.full_face,
+                        pupil_refined=None,
+                        iris_refined=None,
+                        lateral_canthus_refined=None,
+                        medial_canthus_refined=None,
+                        mode=mode,
+                        eye=eye,
+                        conjunctiva_gap_mm=None,
                     )
                 )
             except (DetectionError, ValueError, OSError) as exc:
@@ -344,6 +499,7 @@ def process_directory(
                         lateral_canthus_refined=None,
                         medial_canthus_refined=None,
                         mode=mode,
+                        eye=eye,
                         conjunctiva_gap_mm=None,
                     )
                 )
@@ -381,6 +537,7 @@ def write_csv(records: Sequence[TimeSeriesRecord], output_path: Path) -> None:
                     _fmt_bool(rec.lateral_canthus_refined),
                     _fmt_bool(rec.medial_canthus_refined),
                     rec.mode,
+                    rec.eye,
                     _fmt_float(rec.conjunctiva_gap_mm, 2),
                     rec.error,
                 ]
@@ -424,6 +581,7 @@ def write_timeline_plot(
     plot_path: Path,
     *,
     mode: MeasurementMode = "axial",
+    eye: MeasuredEye = "right",
     include_trend: bool = True,
     forecast_days: float = DEFAULT_FORECAST_DAYS,
     trend_window_days: float | None = None,
@@ -433,18 +591,22 @@ def write_timeline_plot(
     clearance_threshold: float = DEFAULT_CLEARANCE_THRESHOLD,
     daily: bool = True,
     daily_stat: DailyStat = "mean",
+    show_pose_panel: bool | None = None,
+    min_yaw_deg: float | None = None,
+    max_pitch_deg: float | None = None,
 ) -> bool:
-    """Plot the duction score time series with optional daily aggregation & trend cone."""
+    """Plot the duction score time series with optional daily aggregation, trend & pose panel."""
     valid = [r for r in records if r.status == "ok" and r.score is not None]
     if not valid:
         return False
 
     raw_times = [r.timestamp for r in valid]
     raw_scores = [r.score for r in valid if r.score is not None]
+    eye_title = "Left Eye" if eye == "left" else "Right Eye"
     title = (
-        "Right Eye Lateral Conjunctiva Duction Time Series"
+        f"{eye_title} Lateral Conjunctiva Duction Time Series"
         if mode == "sideways"
-        else "Right Eye Pupil Axial Position Time Series"
+        else f"{eye_title} Pupil Axial Position Time Series"
     )
 
     raw_points: list[tuple[datetime, float]] | None = None
@@ -497,6 +659,46 @@ def write_timeline_plot(
         plot_times = raw_times
         plot_scores = raw_scores
 
+    eff_show_pose = (mode == "sideways") if show_pose_panel is None else show_pose_panel
+    pose_points: list[PosePoint] | None = None
+    if eff_show_pose:
+        pts: list[PosePoint] = []
+        for r in records:
+            if r.head_yaw_deg is None:
+                continue
+            if r.status == "ok" and r.score is not None:
+                pts.append(
+                    PosePoint(
+                        timestamp=r.timestamp,
+                        yaw_deg=r.head_yaw_deg,
+                        pitch_deg=r.head_pitch_deg,
+                        skipped=False,
+                        score=r.score,
+                    )
+                )
+            elif r.status in ("skipped", "excluded_yaw"):
+                pts.append(
+                    PosePoint(
+                        timestamp=r.timestamp,
+                        yaw_deg=r.head_yaw_deg,
+                        pitch_deg=r.head_pitch_deg,
+                        skipped=True,
+                        score=None,
+                    )
+                )
+        pose_points = pts if pts else None
+
+    eff_min_yaw = (
+        DEFAULT_SIDEWAYS_MIN_YAW_DEG
+        if (mode == "sideways" and min_yaw_deg is None)
+        else min_yaw_deg
+    )
+    eff_max_pitch = (
+        DEFAULT_SIDEWAYS_MAX_PITCH_DEG
+        if (mode == "sideways" and max_pitch_deg is None)
+        else max_pitch_deg
+    )
+
     plot_timeline(
         plot_times,
         plot_scores,
@@ -516,6 +718,11 @@ def write_timeline_plot(
         raw_points=raw_points,
         spread_bars=spread_bars,
         point_label=point_label,
+        pose_points=pose_points,
+        show_pose_panel=eff_show_pose,
+        min_yaw_deg=eff_min_yaw,
+        max_pitch_deg=eff_max_pitch,
+        eye=eye,
     )
     return True
 
@@ -638,6 +845,7 @@ def _print_summary(
     other_ref: Path | None,
     *,
     mode: MeasurementMode = "axial",
+    eye: MeasuredEye = "right",
 ) -> None:
     if mode == "sideways":
         baseline_2r = (
@@ -652,7 +860,7 @@ def _print_summary(
             else " (default)"
         )
         print(
-            f"Mode: sideways | Calibration{src_note}: "
+            f"Mode: sideways | Eye: {eye} | Calibration{src_note}: "
             f"0.0 anchor=0.0 mm, 4.0 anchor={baseline_2r:.3f} x 2r (~{baseline_mm:.1f} mm)\n"
         )
         header = (
@@ -684,6 +892,8 @@ def _print_summary(
             status_s = "ok"
         elif rec.status == "excluded_yaw":
             status_s = "excluded_yaw"
+        elif rec.status == "skipped":
+            status_s = f"SKIP: {rec.error}"
         else:
             status_s = f"ERR: {rec.error}"
         if mode == "sideways":
@@ -698,6 +908,12 @@ def _print_summary(
                 f"{ts_str:<26} {rec.filename:<16} {score_s:>6} {raw_s:>6} "
                 f"{pos_s:>7} {yaw_s:>7} {gap_s:>8} {status_s}"
             )
+
+    n_ok = sum(1 for r in records if r.status == "ok")
+    n_skip = sum(1 for r in records if r.status in ("skipped", "excluded_yaw"))
+    n_err = sum(1 for r in records if r.status == "error")
+    if n_skip > 0 or n_err > 0:
+        print(f"\nCounts: {n_ok} measured, {n_skip} skipped, {n_err} error(s)")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -724,6 +940,15 @@ def build_parser() -> argparse.ArgumentParser:
             "Measurement mode: 'axial' tracks frontal pupil position along the canthus axis "
             "(default); 'sideways' measures visible lateral conjunctiva normalized by iris "
             "diameter for oblique head-turned look-at-camera photos"
+        ),
+    )
+    parser.add_argument(
+        "--eye",
+        choices=("right", "left"),
+        default="right",
+        help=(
+            "Anatomical eye to measure: 'right' (default) or 'left'. Sideways pose direction, "
+            "calibration references, overlays, and chart titles automatically follow --eye"
         ),
     )
     parser.add_argument(
@@ -817,6 +1042,29 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--min-yaw",
+        type=_non_negative_float,
+        default=None,
+        help=(
+            "Minimum head yaw in degrees in the abduction direction (sideways mode only; "
+            f"default: {DEFAULT_SIDEWAYS_MIN_YAW_DEG:g}; pass 0 to disable)"
+        ),
+    )
+    parser.add_argument(
+        "--max-pitch",
+        type=_non_negative_float,
+        default=None,
+        help=(
+            "Maximum allowed absolute head pitch in degrees (sideways mode only; "
+            f"default: {DEFAULT_SIDEWAYS_MAX_PITCH_DEG:g}; pass 0 to disable)"
+        ),
+    )
+    parser.add_argument(
+        "--no-pose-panel",
+        action="store_true",
+        help="Disable the companion head-pose panel below the timeline chart in sideways mode",
+    )
+    parser.add_argument(
         "--reference-dir",
         type=Path,
         default=Path("reference"),
@@ -895,37 +1143,51 @@ def main(argv: Sequence[str] | None = None) -> int:
         no_calibrate=args.no_calibrate,
     )
     mode: MeasurementMode = args.mode
+    eye: MeasuredEye = args.eye
     if mode == "sideways" and args.max_yaw is not None:
         parser.error(
             "--max-yaw is only supported with --mode axial "
             "(sideways mode uses intentional head turns)"
         )
+    if mode == "axial" and (args.min_yaw is not None or args.max_pitch is not None):
+        parser.error("--min-yaw and --max-pitch are only supported with --mode sideways")
     if args.no_daily and args.daily_stat is not None:
         parser.error("--daily-stat cannot be combined with --no-daily")
+    excluded_refs: list[Path] = []
     try:
         records, calibration = process_directory(
             args.input_dir,
             model_path=args.model,
             overlay_dir=overlay_dir,
             mode=mode,
+            eye=eye,
             straight_ahead_ratio=args.straight_ahead_pos,
             buried_pupil_ratio=args.buried_pos,
             straight_gap_over_2r=args.straight_gap_ratio,
             straight_ref_path=straight_ref,
             other_eye_ref_path=other_ref,
             max_yaw_deg=args.max_yaw,
+            min_yaw_deg=args.min_yaw,
+            max_pitch_deg=args.max_pitch,
             mirrored=args.mirrored,
+            excluded_refs=excluded_refs,
         )
     except FileNotFoundError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
+
+    if excluded_refs:
+        names = ", ".join(p.name for p in excluded_refs)
+        print(
+            f"Excluded {len(excluded_refs)} calibration reference(s) from the time series ({names})"
+        )
 
     if not records:
         print(f"No supported images found in {args.input_dir}", file=sys.stderr)
         return 1
 
     write_csv(records, args.output)
-    _print_summary(records, calibration, straight_ref, other_ref, mode=mode)
+    _print_summary(records, calibration, straight_ref, other_ref, mode=mode, eye=eye)
 
     use_daily = not args.no_daily
     daily_stat: DailyStat = args.daily_stat if args.daily_stat is not None else "mean"
@@ -981,6 +1243,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         records,
         args.plot,
         mode=mode,
+        eye=eye,
         include_trend=not args.no_trend,
         forecast_days=args.forecast_days,
         trend_window_days=args.trend_window,
@@ -990,6 +1253,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         clearance_threshold=clearance_threshold,
         daily=use_daily,
         daily_stat=daily_stat,
+        show_pose_panel=(mode == "sideways") and not args.no_pose_panel,
+        min_yaw_deg=args.min_yaw,
+        max_pitch_deg=args.max_pitch,
     ):
         print(f"Saved timeline chart to {args.plot}")
 

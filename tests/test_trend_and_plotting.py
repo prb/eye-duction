@@ -6,18 +6,22 @@ import math
 import statistics
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Literal
 
+import numpy as np
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
 from eye_duction.cli import (
     TimeSeriesRecord,
+    _compute_records_analysis,
     _compute_records_trend,
     build_parser,
     write_timeline_plot,
 )
-from eye_duction.plotting import format_trend_summary, plot_timeline
+from eye_duction.plotting import PosePoint, format_trend_summary, plot_timeline
+from eye_duction.recovery import TrendModel
 from eye_duction.trend import DailyStat, aggregate_by_day, fit_linear_trend, student_t_critical
 
 _BASE_DT = datetime(2026, 12, 1, 7, 0, 0, tzinfo=UTC)
@@ -540,6 +544,11 @@ def test_trend_window_with_fewer_than_two_days_draws_no_trend(
         raw_points: list[tuple[datetime, float]] | None = None,
         spread_bars: list[tuple[float, float]] | None = None,
         point_label: str = "Measurements",
+        pose_points: list[PosePoint] | None = None,
+        show_pose_panel: bool = False,
+        min_yaw_deg: float | None = None,
+        max_pitch_deg: float | None = None,
+        eye: Literal["right", "left"] = "right",
     ) -> object:
         assert precomputed_trend is None
         assert precomputed_analysis is None
@@ -564,6 +573,11 @@ def test_trend_window_with_fewer_than_two_days_draws_no_trend(
             raw_points=raw_points,
             spread_bars=spread_bars,
             point_label=point_label,
+            pose_points=pose_points,
+            show_pose_panel=show_pose_panel,
+            min_yaw_deg=min_yaw_deg,
+            max_pitch_deg=max_pitch_deg,
+            eye=eye,
         )
         captured.append((res, allow_refit, no_trend_subtitle))
         return res
@@ -580,6 +594,154 @@ def test_trend_window_with_fewer_than_two_days_draws_no_trend(
     assert isinstance(subtitle, str) and "--trend-window" in subtitle
 
 
+def test_pose_panel_renders_accepted_and_skipped_points_and_respects_toggle(
+    tmp_path: Path,
+) -> None:
+    """Sideways pose panel renders taller 2-panel chart with skipped shots; toggle disables it."""
+    from PIL import Image
+
+    recs = [
+        # Old skipped photo from a year earlier must not break rendering
+        TimeSeriesRecord(
+            timestamp=datetime(2025, 4, 17, 8, 14, tzinfo=UTC),
+            timestamp_source="exif",
+            filename="old_straight.png",
+            status="skipped",
+            error="head not turned enough (yaw +11.5 deg < 25 deg)",
+            score=None,
+            score_raw=None,
+            pupil_rel_pos=None,
+            conjunctiva_score=None,
+            lateral_sclera_px=None,
+            lateral_sclera_ratio=None,
+            lateral_sclera_area_ratio=None,
+            eye_width_px=200.0,
+            iris_radius_px=None,
+            head_yaw_deg=11.5,
+            head_pitch_deg=-4.1,
+            head_roll_deg=0.0,
+            full_face=False,
+            pupil_refined=None,
+            iris_refined=None,
+            lateral_canthus_refined=None,
+            medial_canthus_refined=None,
+            mode="sideways",
+            conjunctiva_gap_mm=None,
+        ),
+        # Three active days with both accepted and skipped (wrong-way) shots
+        *[
+            TimeSeriesRecord(
+                timestamp=datetime(2026, 12, 8 + d, 14, 0, tzinfo=UTC),
+                timestamp_source="filename",
+                filename=f"ok_{d}.jpg",
+                status="ok",
+                error="",
+                score=1.1 + 0.2 * d,
+                score_raw=1.1 + 0.2 * d,
+                pupil_rel_pos=None,
+                conjunctiva_score=1.1 + 0.2 * d,
+                lateral_sclera_px=5.0,
+                lateral_sclera_ratio=0.1,
+                lateral_sclera_area_ratio=None,
+                eye_width_px=130.0,
+                iris_radius_px=28.0,
+                head_yaw_deg=30.0 + 4.0 * d,
+                head_pitch_deg=-2.0 + 3.0 * d,
+                head_roll_deg=1.0,
+                full_face=True,
+                pupil_refined=True,
+                iris_refined=True,
+                lateral_canthus_refined=False,
+                medial_canthus_refined=False,
+                mode="sideways",
+                conjunctiva_gap_mm=1.0,
+            )
+            for d in range(3)
+        ],
+        TimeSeriesRecord(
+            timestamp=datetime(2026, 12, 9, 14, 1, tzinfo=UTC),
+            timestamp_source="filename",
+            filename="wrong_way.jpg",
+            status="skipped",
+            error="head turned the wrong way (yaw -38.6 deg)",
+            score=None,
+            score_raw=None,
+            pupil_rel_pos=None,
+            conjunctiva_score=None,
+            lateral_sclera_px=None,
+            lateral_sclera_ratio=None,
+            lateral_sclera_area_ratio=None,
+            eye_width_px=43.0,
+            iris_radius_px=None,
+            head_yaw_deg=-38.6,
+            head_pitch_deg=1.7,
+            head_roll_deg=0.0,
+            full_face=True,
+            pupil_refined=None,
+            iris_refined=None,
+            lateral_canthus_refined=None,
+            medial_canthus_refined=None,
+            mode="sideways",
+            conjunctiva_gap_mm=None,
+        ),
+    ]
+
+    with_panel = tmp_path / "with_pose.png"
+    without_panel = tmp_path / "without_pose.png"
+    assert write_timeline_plot(recs, with_panel, mode="sideways", show_pose_panel=True)
+    assert write_timeline_plot(recs, without_panel, mode="sideways", show_pose_panel=False)
+
+    with Image.open(with_panel) as im_with, Image.open(without_panel) as im_without:
+        assert im_with.height > im_without.height
+
+    # Direct plot_timeline call with explicit PosePoint list and custom min_yaw_deg
+    direct_path = tmp_path / "direct_pose.png"
+    pts = [
+        PosePoint(datetime(2026, 12, 8, 14, 0, tzinfo=UTC), yaw_deg=32.0, pitch_deg=1.0, score=1.1),
+        PosePoint(
+            datetime(2026, 12, 9, 14, 0, tzinfo=UTC), yaw_deg=-36.0, pitch_deg=2.0, skipped=True
+        ),
+        PosePoint(
+            datetime(2026, 12, 10, 14, 0, tzinfo=UTC), yaw_deg=38.0, pitch_deg=5.0, score=1.4
+        ),
+    ]
+    plot_timeline(
+        [datetime(2026, 12, 8, 14, 0, tzinfo=UTC), datetime(2026, 12, 10, 14, 0, tzinfo=UTC)],
+        [1.1, 1.4],
+        direct_path,
+        pose_points=pts,
+        show_pose_panel=True,
+        min_yaw_deg=20.0,
+        max_pitch_deg=15.0,
+    )
+    assert direct_path.is_file() and direct_path.stat().st_size > 5000
+
+    # Left-eye pose panel: accepted shots have negative yaw, wrong-way skipped have positive yaw
+    left_path = tmp_path / "left_pose.png"
+    left_pts = [
+        PosePoint(
+            datetime(2026, 12, 8, 14, 0, tzinfo=UTC), yaw_deg=-34.0, pitch_deg=1.0, score=0.2
+        ),
+        PosePoint(
+            datetime(2026, 12, 9, 14, 0, tzinfo=UTC), yaw_deg=36.0, pitch_deg=-2.0, skipped=True
+        ),
+        PosePoint(
+            datetime(2026, 12, 10, 14, 0, tzinfo=UTC), yaw_deg=-40.0, pitch_deg=3.0, score=0.1
+        ),
+    ]
+    plot_timeline(
+        [datetime(2026, 12, 8, 14, 0, tzinfo=UTC), datetime(2026, 12, 10, 14, 0, tzinfo=UTC)],
+        [0.2, 0.1],
+        left_path,
+        pose_points=left_pts,
+        show_pose_panel=True,
+        min_yaw_deg=25.0,
+        max_pitch_deg=15.0,
+        eye="left",
+    )
+    assert left_path.is_file() and left_path.stat().st_size > 5000
+
+
 def test_aggregate_by_day_validation() -> None:
     """aggregate_by_day rejects mismatched lengths, non-finite scores, and negative merge hours."""
     assert aggregate_by_day([], []) == []
@@ -589,3 +751,196 @@ def test_aggregate_by_day_validation() -> None:
         aggregate_by_day([_BASE_DT], [float("nan")])
     with pytest.raises(ValueError, match="midnight_merge_hours"):
         aggregate_by_day([_BASE_DT], [1.0], midnight_merge_hours=-1.0)
+
+
+@pytest.mark.parametrize("model", ["linear", "auto", "gp", "exp-decay", "hinge-linear"])
+def test_pose_panel_with_all_trend_models_excludes_skipped_from_fit(
+    tmp_path: Path,
+    model: TrendModel,
+) -> None:
+    """Every --trend-model renders cleanly with the pose panel and ignores skipped photos."""
+    from PIL import Image
+
+    scores_by_day = [1.5, 1.55, 1.6, 1.58, 1.28, 1.02, 0.82, 0.65, 0.50]
+    recs: list[TimeSeriesRecord] = []
+    for day_idx, sc in enumerate(scores_by_day):
+        for shot in range(2):
+            recs.append(
+                TimeSeriesRecord(
+                    timestamp=datetime(2026, 12, 1 + day_idx, 10, shot * 5, tzinfo=UTC),
+                    timestamp_source="filename",
+                    filename=f"d{day_idx}_s{shot}.jpg",
+                    status="ok",
+                    error="",
+                    score=sc + (0.04 if shot else -0.04),
+                    score_raw=sc + (0.04 if shot else -0.04),
+                    pupil_rel_pos=None,
+                    conjunctiva_score=sc,
+                    lateral_sclera_px=5.0,
+                    lateral_sclera_ratio=0.1,
+                    lateral_sclera_area_ratio=None,
+                    eye_width_px=130.0,
+                    iris_radius_px=28.0,
+                    head_yaw_deg=32.0 + 1.5 * shot + 0.5 * day_idx,
+                    head_pitch_deg=-1.0 + 0.5 * shot,
+                    head_roll_deg=0.0,
+                    full_face=True,
+                    pupil_refined=True,
+                    iris_refined=True,
+                    lateral_canthus_refined=False,
+                    medial_canthus_refined=False,
+                    mode="sideways",
+                    conjunctiva_gap_mm=1.0,
+                )
+            )
+    # Add skipped wrong-way and straight-on shots that must never enter the model fit
+    recs.extend(
+        [
+            TimeSeriesRecord(
+                timestamp=datetime(2026, 12, 5, 10, 10, tzinfo=UTC),
+                timestamp_source="filename",
+                filename="wrong_way.jpg",
+                status="skipped",
+                error="head turned the wrong way (yaw -38.0 deg)",
+                score=None,
+                score_raw=None,
+                pupil_rel_pos=None,
+                conjunctiva_score=None,
+                lateral_sclera_px=None,
+                lateral_sclera_ratio=None,
+                lateral_sclera_area_ratio=None,
+                eye_width_px=45.0,
+                iris_radius_px=None,
+                head_yaw_deg=-38.0,
+                head_pitch_deg=2.0,
+                head_roll_deg=0.0,
+                full_face=True,
+                pupil_refined=None,
+                iris_refined=None,
+                lateral_canthus_refined=None,
+                medial_canthus_refined=None,
+                mode="sideways",
+                conjunctiva_gap_mm=None,
+            ),
+            TimeSeriesRecord(
+                timestamp=datetime(2026, 12, 8, 10, 10, tzinfo=UTC),
+                timestamp_source="filename",
+                filename="straight_skip.jpg",
+                status="skipped",
+                error="head not turned enough (yaw +4.0 deg < 25 deg)",
+                score=None,
+                score_raw=None,
+                pupil_rel_pos=None,
+                conjunctiva_score=None,
+                lateral_sclera_px=None,
+                lateral_sclera_ratio=None,
+                lateral_sclera_area_ratio=None,
+                eye_width_px=150.0,
+                iris_radius_px=None,
+                head_yaw_deg=4.0,
+                head_pitch_deg=-1.0,
+                head_roll_deg=0.0,
+                full_face=True,
+                pupil_refined=None,
+                iris_refined=None,
+                lateral_canthus_refined=None,
+                medial_canthus_refined=None,
+                mode="sideways",
+                conjunctiva_gap_mm=None,
+            ),
+        ]
+    )
+
+    analysis, aggs = _compute_records_analysis(recs, trend_model=model, daily=True)
+    assert len(aggs) == len(scores_by_day)
+    assert analysis is not None
+    assert analysis.n == len(scores_by_day)
+
+    out_png = tmp_path / f"pose_{model}.png"
+    assert write_timeline_plot(
+        recs,
+        out_png,
+        mode="sideways",
+        trend_model=model,
+        precomputed_analysis=analysis if model != "linear" else None,
+        precomputed_trend=analysis.linear if model == "linear" else None,
+        show_pose_panel=True,
+    )
+    with Image.open(out_png) as im:
+        assert im.height > 900  # 2-panel tall layout (6.8 in * 150 dpi)
+
+
+def test_pose_panel_top_scatter_avoids_duplicates_and_keeps_unposed_shots(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Top panel must not double-plot single-shot/--no-daily points or drop unposed ok shots."""
+    from matplotlib.collections import PathCollection
+    from matplotlib.figure import Figure
+
+    real_savefig = Figure.savefig
+    recorded_top: dict[str, int] = {}
+
+    def _spy_savefig(self: Figure, fname: str | Path) -> None:
+        top_ax = self.axes[0]
+        recorded_top.clear()
+        for col in top_ax.collections:
+            if isinstance(col, PathCollection):
+                lbl = str(col.get_label())
+                if lbl and not lbl.startswith("_"):
+                    recorded_top[lbl] = int(np.asarray(col.get_offsets()).shape[0])
+        real_savefig(self, fname)
+
+    def _rec(day: int, minute: int, score: float, yaw: float | None) -> TimeSeriesRecord:
+        return TimeSeriesRecord(
+            timestamp=datetime(2026, 12, 8 + day, 12, minute, tzinfo=UTC),
+            timestamp_source="filename",
+            filename=f"d{day}_m{minute}.jpg",
+            status="ok",
+            error="",
+            score=score,
+            score_raw=score,
+            pupil_rel_pos=None,
+            conjunctiva_score=score,
+            lateral_sclera_px=5.0,
+            lateral_sclera_ratio=0.1,
+            lateral_sclera_area_ratio=None,
+            eye_width_px=130.0,
+            iris_radius_px=28.0,
+            head_yaw_deg=yaw,
+            head_pitch_deg=0.0 if yaw is not None else None,
+            head_roll_deg=0.0 if yaw is not None else None,
+            full_face=True,
+            pupil_refined=True,
+            iris_refined=True,
+            lateral_canthus_refined=False,
+            medial_canthus_refined=False,
+            mode="sideways",
+            conjunctiva_gap_mm=1.0,
+        )
+
+    # Day 0: single shot (with yaw); Day 1: 2 shots (one with yaw, one missing pose!)
+    recs = [
+        _rec(0, 0, 1.1, 32.0),
+        _rec(1, 0, 1.3, 36.0),
+        _rec(1, 5, 1.5, None),
+    ]
+
+    monkeypatch.setattr(Figure, "savefig", _spy_savefig)
+
+    # 1. Daily mode: Day 0 is single-shot -> NOT duplicated in Individual shots;
+    #    Day 1 has 1 posed + 1 unposed shot -> BOTH appear in Individual shots!
+    daily_png = tmp_path / "daily_unposed.png"
+    assert write_timeline_plot(recs, daily_png, mode="sideways", daily=True, show_pose_panel=True)
+    assert recorded_top["Individual shots (yaw)"] == 1  # only Day 1 posed shot, NOT Day 0
+    assert recorded_top["Individual shots (no pose)"] == 1  # Day 1 unposed shot kept!
+    assert recorded_top["Daily mean"] == 2
+
+    # 2. --no-daily mode: NO "Individual shots" scatter at all; primary markers carry yaw/no-pose
+    nodaily_png = tmp_path / "nodaily_unposed.png"
+    assert write_timeline_plot(
+        recs, nodaily_png, mode="sideways", daily=False, show_pose_panel=True
+    )
+    assert "Individual shots (yaw)" not in recorded_top
+    assert recorded_top["Measurements (yaw)"] == 2
+    assert recorded_top["Measurements (no pose)"] == 1

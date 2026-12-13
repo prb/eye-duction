@@ -49,15 +49,36 @@ _MP_RIGHT_IRIS_RING = (469, 470, 471, 472)
 
 
 MeasurementMode = Literal["axial", "sideways"]
+MeasuredEye = Literal["right", "left"]
 
 _SIDEWAYS_MIN_VALID_RAYS = 3
 _SIDEWAYS_MIN_RAY_SPAN_PX = 2.0
 _SIDEWAYS_MIN_EYE_WIDTH_PX = 80.0
-_SIDEWAYS_MIN_YAW_DEG = -15.0
+_SIDEWAYS_WRONG_WAY_YAW_DEG = -15.0
+DEFAULT_SIDEWAYS_MIN_YAW_DEG = 25.0
+DEFAULT_SIDEWAYS_MAX_PITCH_DEG = 15.0
 
 
 class DetectionError(RuntimeError):
     """Raised when the eye or its key landmarks cannot be reliably detected."""
+
+
+class PoseSkippedError(DetectionError):
+    """Raised when a photo fails sideways head-pose gating (recorded as status='skipped')."""
+
+    def __init__(
+        self,
+        reason: str,
+        *,
+        head_pose: HeadPose | None,
+        eye_width_px: float,
+        full_face: bool,
+    ) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.head_pose = head_pose
+        self.eye_width_px = eye_width_px
+        self.full_face = full_face
 
 
 @dataclass(frozen=True)
@@ -100,6 +121,7 @@ class EyeDetectionResult:
     roi_bounds: tuple[int, int, int, int]  # (x0, y0, x1, y1) in original image coords
     fissure_mask_roi: NDArray[np.uint8] | None
     sideways: SidewaysDetectionDetails | None = None
+    eye: MeasuredEye = "right"
 
 
 def resolve_model_path(explicit_path: Path | None = None, *, allow_download: bool = True) -> Path:
@@ -805,25 +827,90 @@ class RightEyeDetector:
         *,
         calibration: Calibration | None = None,
         mode: MeasurementMode = "axial",
+        eye: MeasuredEye = "right",
+        min_yaw_deg: float | None = None,
+        max_pitch_deg: float | None = None,
     ) -> EyeDetectionResult:
-        """Analyze an RGB image array and return refined eye geometry and duction score."""
-        h, w = rgb.shape[:2]
-        mp_lat, mp_med, mp_iris, mp_iris_r, full_face, head_pose = self._detect_coarse_landmarks(
-            rgb
+        """Analyze an RGB image array and return refined eye geometry and duction score.
+
+        When ``eye="left"``, the image is mirrored horizontally before running the single
+        right-eye detection pipeline, then all reported coordinates, overlay axes, and
+        anatomical head-pose angles (yaw and roll) are transformed back to the input image.
+        """
+        if eye not in ("right", "left"):
+            raise ValueError(f"Unsupported eye: {eye!r} (expected 'right' or 'left')")
+        flip_for_left = eye == "left"
+        work_rgb = _as_u8(np.ascontiguousarray(rgb[:, ::-1, :])) if flip_for_left else rgb
+        h, w = work_rgb.shape[:2]
+        mp_lat, mp_med, mp_iris, mp_iris_r, full_face, work_pose = self._detect_coarse_landmarks(
+            work_rgb
+        )
+        head_pose = (
+            HeadPose(
+                yaw_deg=-work_pose.yaw_deg,
+                pitch_deg=work_pose.pitch_deg,
+                roll_deg=-work_pose.roll_deg,
+            )
+            if (flip_for_left and work_pose is not None)
+            else work_pose
         )
         mp_eye_width = math.hypot(mp_med.x - mp_lat.x, mp_med.y - mp_lat.y)
         if mp_eye_width < 15.0:
             raise DetectionError(f"Detected eye width too small ({mp_eye_width:.1f} px)")
         if mode == "sideways":
+            # Check head pose BEFORE eye width so wrong-way photos (where the tested eye is
+            # foreshortened on the far side of the face) report the real pose cause.
+            if work_pose is not None and head_pose is not None:
+                if work_pose.yaw_deg <= _SIDEWAYS_WRONG_WAY_YAW_DEG:
+                    raise PoseSkippedError(
+                        f"head turned the wrong way (yaw {head_pose.yaw_deg:+.1f} deg)",
+                        head_pose=head_pose,
+                        eye_width_px=mp_eye_width,
+                        full_face=full_face,
+                    )
+                if (
+                    min_yaw_deg is not None
+                    and min_yaw_deg > 0.0
+                    and work_pose.yaw_deg < min_yaw_deg
+                ):
+                    msg = (
+                        f"head not turned enough (yaw {head_pose.yaw_deg:+.1f} deg; "
+                        f"need <= -{min_yaw_deg:g} deg)"
+                        if flip_for_left
+                        else f"head not turned enough (yaw {head_pose.yaw_deg:+.1f} deg "
+                        f"< {min_yaw_deg:g} deg)"
+                    )
+                    raise PoseSkippedError(
+                        msg,
+                        head_pose=head_pose,
+                        eye_width_px=mp_eye_width,
+                        full_face=full_face,
+                    )
+                if (
+                    max_pitch_deg is not None
+                    and max_pitch_deg > 0.0
+                    and abs(head_pose.pitch_deg) > max_pitch_deg
+                ):
+                    raise PoseSkippedError(
+                        f"head pitched (pitch {head_pose.pitch_deg:+.1f} deg; "
+                        f"limit +/-{max_pitch_deg:g} deg)",
+                        head_pose=head_pose,
+                        eye_width_px=mp_eye_width,
+                        full_face=full_face,
+                    )
+            elif (min_yaw_deg is not None and min_yaw_deg > 0.0) or (
+                max_pitch_deg is not None and max_pitch_deg > 0.0
+            ):
+                raise PoseSkippedError(
+                    "head pose unavailable for sideways pose check",
+                    head_pose=None,
+                    eye_width_px=mp_eye_width,
+                    full_face=full_face,
+                )
             if mp_eye_width < _SIDEWAYS_MIN_EYE_WIDTH_PX:
                 raise DetectionError(
                     f"Detected eye width too small for sideways mode ({mp_eye_width:.1f} px "
                     f"< {_SIDEWAYS_MIN_EYE_WIDTH_PX:.0f} px)"
-                )
-            if head_pose is not None and head_pose.yaw_deg < _SIDEWAYS_MIN_YAW_DEG:
-                raise DetectionError(
-                    f"Head turned away from tested eye (yaw {head_pose.yaw_deg:+.1f} deg "
-                    f"< {_SIDEWAYS_MIN_YAW_DEG:.0f} deg)"
                 )
 
         cx = (mp_lat.x + mp_med.x) / 2.0
@@ -833,7 +920,7 @@ class RightEyeDetector:
         y0 = max(0, int(cy - mp_eye_width * 0.6))
         y1 = min(h, int(cy + mp_eye_width * 0.6))
 
-        roi_bgr = _as_u8(cv2.cvtColor(rgb[y0:y1, x0:x1], cv2.COLOR_RGB2BGR))
+        roi_bgr = _as_u8(cv2.cvtColor(work_rgb[y0:y1, x0:x1], cv2.COLOR_RGB2BGR))
         roi_clean, spec_mask = _inpaint_specular_highlights(roi_bgr)
         gray_clean = _as_u8(cv2.cvtColor(roi_clean, cv2.COLOR_BGR2GRAY))
         red_clean = roi_clean[:, :, 2]
@@ -928,6 +1015,36 @@ class RightEyeDetector:
             else compute_duction_measurement(geometry, calibration=active_cal)
         )
 
+        out_roi_bounds = (x0, y0, x1, y1)
+        out_fissure = fissure_mask
+        out_sideways = sideways_details
+        if flip_for_left:
+            max_x = float(w - 1)
+            geometry = EyeGeometry(
+                lateral_canthus=Point2D(
+                    max_x - geometry.lateral_canthus.x, geometry.lateral_canthus.y
+                ),
+                medial_canthus=Point2D(
+                    max_x - geometry.medial_canthus.x, geometry.medial_canthus.y
+                ),
+                pupil_center=Point2D(max_x - geometry.pupil_center.x, geometry.pupil_center.y),
+                pupil_radius=geometry.pupil_radius,
+                iris_center=Point2D(max_x - geometry.iris_center.x, geometry.iris_center.y),
+                iris_radius=geometry.iris_radius,
+            )
+            out_roi_bounds = (w - x1, y0, w - x0, y1)
+            if out_fissure is not None:
+                out_fissure = _as_u8(np.ascontiguousarray(out_fissure[:, ::-1]))
+            if out_sideways is not None:
+                ux, uy = out_sideways.axis_u
+                nx, ny = out_sideways.axis_n
+                out_sideways = SidewaysDetectionDetails(
+                    measurement=out_sideways.measurement,
+                    ray_spans=out_sideways.ray_spans,
+                    axis_u=(-ux, uy),
+                    axis_n=(-nx, ny),
+                )
+
         return EyeDetectionResult(
             geometry=geometry,
             measurement=measurement,
@@ -938,9 +1055,10 @@ class RightEyeDetector:
             full_face=full_face,
             head_pose=head_pose,
             lateral_sclera_area_ratio=lateral_sclera_area_ratio,
-            roi_bounds=(x0, y0, x1, y1),
-            fissure_mask_roi=fissure_mask,
-            sideways=sideways_details,
+            roi_bounds=out_roi_bounds,
+            fissure_mask_roi=out_fissure,
+            sideways=out_sideways,
+            eye=eye,
         )
 
     def detect_file(
@@ -950,10 +1068,20 @@ class RightEyeDetector:
         mirrored: bool = False,
         calibration: Calibration | None = None,
         mode: MeasurementMode = "axial",
+        eye: MeasuredEye = "right",
+        min_yaw_deg: float | None = None,
+        max_pitch_deg: float | None = None,
     ) -> EyeDetectionResult:
-        """Load an image file and analyze the right eye."""
+        """Load an image file and analyze the requested eye."""
         rgb = load_image_rgb(path, mirrored=mirrored)
-        return self.detect_rgb(rgb, calibration=calibration, mode=mode)
+        return self.detect_rgb(
+            rgb,
+            calibration=calibration,
+            mode=mode,
+            eye=eye,
+            min_yaw_deg=min_yaw_deg,
+            max_pitch_deg=max_pitch_deg,
+        )
 
 
 def calibrate_from_references(
@@ -963,15 +1091,16 @@ def calibrate_from_references(
     other_eye_path: Path | None = None,
     mirrored: bool = False,
     mode: MeasurementMode = "axial",
+    eye: MeasuredEye = "right",
 ) -> Calibration:
     """Derive subject-specific calibration anchors from STRAIGHT and/or OTHER_EYE photos.
 
-    - straight_path: full-face or right-eye straight-ahead image. When both eyes are visible,
-      averages the right eye and horizontally mirrored left eye to cancel minor head yaw.
-      In ``sideways`` mode, also measures the straight-ahead lateral conjunctiva ratio
-      ``gap / (2r)`` used as the 4.0 anchor.
-    - other_eye_path: photo of the subject's left eye fully abducted to its lateral canthus;
-      horizontally flipped so it acts as a score = 0.0 reference in ``axial`` mode.
+    - straight_path: full-face or single-eye straight-ahead image. When both eyes are visible,
+      averages both eyes to cancel minor head yaw. In ``sideways`` mode, also measures the
+      straight-ahead lateral conjunctiva ratio ``gap / (2r)`` used as the 4.0 anchor.
+    - other_eye_path: photo of the opposite (healthy) eye fully abducted to its lateral canthus
+      (left eye when ``eye="right"``, right eye when ``eye="left"``); mirrored onto the measured
+      eye to establish the score = 0.0 reference in ``axial`` mode.
     """
     straight_pupil = DEFAULT_STRAIGHT_AHEAD_RATIO
     straight_sclera: float | None = None
@@ -979,34 +1108,39 @@ def calibrate_from_references(
     straight_gap_over_2r: float | None = None
 
     if straight_path is not None:
-        right_res = detector.detect_file(straight_path, mirrored=mirrored)
-        if right_res.measurement is not None:
-            pupil_vals = [right_res.measurement.pupil_rel_pos]
-            sclera_vals = [right_res.measurement.lateral_sclera_ratio]
-            if right_res.full_face:
-                left_res = detector.detect_file(straight_path, mirrored=not mirrored)
-                if left_res.measurement is not None:
-                    pupil_vals.append(left_res.measurement.pupil_rel_pos)
-                    sclera_vals.append(left_res.measurement.lateral_sclera_ratio)
+        primary_res = detector.detect_file(straight_path, mirrored=mirrored, eye=eye)
+        if primary_res.measurement is not None:
+            pupil_vals = [primary_res.measurement.pupil_rel_pos]
+            sclera_vals = [primary_res.measurement.lateral_sclera_ratio]
+            if primary_res.full_face:
+                opp_res = detector.detect_file(straight_path, mirrored=not mirrored, eye=eye)
+                if opp_res.measurement is not None:
+                    pupil_vals.append(opp_res.measurement.pupil_rel_pos)
+                    sclera_vals.append(opp_res.measurement.lateral_sclera_ratio)
             straight_pupil = float(np.mean(pupil_vals))
             straight_sclera = float(np.mean(sclera_vals))
 
         if mode == "sideways":
-            sw_right = detector.detect_file(straight_path, mirrored=mirrored, mode="sideways")
+            sw_primary = detector.detect_file(
+                straight_path, mirrored=mirrored, mode="sideways", eye=eye
+            )
             gap_vals: list[float] = []
-            if sw_right.sideways is not None and sw_right.sideways.measurement.gap_over_2r > 0.0:
-                gap_vals.append(sw_right.sideways.measurement.gap_over_2r)
-            if sw_right.full_face:
-                sw_left = detector.detect_file(
-                    straight_path, mirrored=not mirrored, mode="sideways"
+            if (
+                sw_primary.sideways is not None
+                and sw_primary.sideways.measurement.gap_over_2r > 0.0
+            ):
+                gap_vals.append(sw_primary.sideways.measurement.gap_over_2r)
+            if sw_primary.full_face:
+                sw_opp = detector.detect_file(
+                    straight_path, mirrored=not mirrored, mode="sideways", eye=eye
                 )
-                if sw_left.sideways is not None and sw_left.sideways.measurement.gap_over_2r > 0.0:
-                    gap_vals.append(sw_left.sideways.measurement.gap_over_2r)
+                if sw_opp.sideways is not None and sw_opp.sideways.measurement.gap_over_2r > 0.0:
+                    gap_vals.append(sw_opp.sideways.measurement.gap_over_2r)
             if gap_vals:
                 straight_gap_over_2r = float(np.mean(gap_vals))
 
     if other_eye_path is not None:
-        other_res = detector.detect_file(other_eye_path, mirrored=not mirrored)
+        other_res = detector.detect_file(other_eye_path, mirrored=not mirrored, eye=eye)
         if other_res.measurement is not None:
             buried_pupil = other_res.measurement.pupil_rel_pos
 
@@ -1186,9 +1320,10 @@ def render_debug_overlay(
         pose = result.head_pose
         yaw_excluded = max_yaw_deg is not None and abs(pose.yaw_deg) > max_yaw_deg
         flag = f" [EXCLUDED >{max_yaw_deg:.1f}]" if yaw_excluded and max_yaw_deg is not None else ""
+        eye_lbl = "Left eye" if result.eye == "left" else "Right eye"
         line3 = (
-            f"Yaw: {pose.yaw_deg:+.1f} deg  |  Pitch: {pose.pitch_deg:+.1f} deg  |  "
-            f"Roll: {pose.roll_deg:+.1f} deg{flag}"
+            f"{eye_lbl}  |  Yaw: {pose.yaw_deg:+.1f} deg  |  "
+            f"Pitch: {pose.pitch_deg:+.1f} deg  |  Roll: {pose.roll_deg:+.1f} deg{flag}"
         )
         line3_color = (70, 185, 255) if yaw_excluded else (180, 220, 255)
         cv2.putText(
