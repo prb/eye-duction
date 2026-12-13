@@ -40,8 +40,15 @@ from eye_duction.metadata import (
 )
 from eye_duction.plotting import (
     DEFAULT_FORECAST_DAYS,
+    format_recovery_summary,
     format_trend_summary,
     plot_timeline,
+)
+from eye_duction.recovery import (
+    DEFAULT_CLEARANCE_THRESHOLD,
+    RecoveryAnalysis,
+    TrendModel,
+    fit_recovery_analysis,
 )
 from eye_duction.trend import (
     DailyAggregate,
@@ -400,6 +407,18 @@ def _non_negative_float(raw: str) -> float:
     return value
 
 
+def _clearance_threshold_float(raw: str) -> float:
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid float value: {raw!r}") from exc
+    if not math.isfinite(value) or not (0.0 < value < 4.0):
+        raise argparse.ArgumentTypeError(
+            f"clearance threshold must be strictly between 0 and 4, got {raw!r}"
+        )
+    return value
+
+
 def write_timeline_plot(
     records: Sequence[TimeSeriesRecord],
     plot_path: Path,
@@ -409,6 +428,9 @@ def write_timeline_plot(
     forecast_days: float = DEFAULT_FORECAST_DAYS,
     trend_window_days: float | None = None,
     precomputed_trend: LinearTrend | None = None,
+    precomputed_analysis: RecoveryAnalysis | None = None,
+    trend_model: TrendModel = "linear",
+    clearance_threshold: float = DEFAULT_CLEARANCE_THRESHOLD,
     daily: bool = True,
     daily_stat: DailyStat = "mean",
 ) -> bool:
@@ -427,30 +449,50 @@ def write_timeline_plot(
 
     raw_points: list[tuple[datetime, float]] | None = None
     spread_bars: list[tuple[float, float]] | None = None
+    obs_counts: list[int] | None = None
+    obs_std_devs: list[float | None] | None = None
     point_label = "Measurements"
     resolved_trend = precomputed_trend
+    resolved_analysis = precomputed_analysis
     no_trend_subtitle: str | None = None
 
     if daily:
         aggs = aggregate_by_day(raw_times, raw_scores, stat=daily_stat)
         plot_times = [a.timestamp for a in aggs]
         plot_scores = [a.value for a in aggs]
+        obs_counts = [a.count for a in aggs]
+        obs_std_devs = [a.std_dev for a in aggs]
         if any(a.count > 1 for a in aggs):
             raw_points = list(zip(raw_times, raw_scores, strict=True))
             spread_bars = [(a.min_value, a.max_value) for a in aggs]
             point_label = f"Daily {daily_stat}"
-        if include_trend and resolved_trend is None:
-            resolved_trend, _ = _compute_records_trend(
-                records,
-                trend_window_days=trend_window_days,
-                daily=True,
-                daily_stat=daily_stat,
+        if include_trend:
+            if trend_model == "linear" and resolved_trend is None:
+                resolved_trend, _ = _compute_records_trend(
+                    records,
+                    trend_window_days=trend_window_days,
+                    daily=True,
+                    daily_stat=daily_stat,
+                )
+            elif trend_model != "linear" and resolved_analysis is None:
+                resolved_analysis, _ = _compute_records_analysis(
+                    records,
+                    trend_model=trend_model,
+                    clearance_threshold=clearance_threshold,
+                    trend_window_days=trend_window_days,
+                    daily=True,
+                    daily_stat=daily_stat,
+                )
+            has_fit = (
+                resolved_trend is not None
+                if trend_model == "linear"
+                else resolved_analysis is not None
             )
-        if include_trend and resolved_trend is None:
-            if len(aggs) < 2 and len(valid) >= 2:
-                no_trend_subtitle = "Need >=2 distinct days for daily trend (use --no-daily)"
-            elif trend_window_days is not None and len(aggs) >= 2:
-                no_trend_subtitle = "Fewer than 2 distinct days within --trend-window"
+            if not has_fit:
+                if len(aggs) < 2 and len(valid) >= 2:
+                    no_trend_subtitle = "Need >=2 distinct days for daily trend (use --no-daily)"
+                elif trend_window_days is not None and len(aggs) >= 2:
+                    no_trend_subtitle = "Fewer than 2 distinct days within --trend-window"
     else:
         plot_times = raw_times
         plot_scores = raw_scores
@@ -463,8 +505,13 @@ def write_timeline_plot(
         forecast_days=forecast_days,
         trend_window_days=None if daily else trend_window_days,
         precomputed_trend=resolved_trend,
+        precomputed_analysis=resolved_analysis,
         allow_refit=not daily,
         no_trend_subtitle=no_trend_subtitle,
+        trend_model=trend_model,
+        clearance_threshold=clearance_threshold,
+        obs_counts=obs_counts,
+        obs_std_devs=obs_std_devs,
         title=title,
         raw_points=raw_points,
         spread_bars=spread_bars,
@@ -492,6 +539,50 @@ def _filter_raw_trend_window(
             kept_t.append(t)
             kept_s.append(s)
     return kept_t, kept_s
+
+
+def _compute_records_analysis(
+    records: Sequence[TimeSeriesRecord],
+    *,
+    trend_model: TrendModel = "linear",
+    clearance_threshold: float = DEFAULT_CLEARANCE_THRESHOLD,
+    trend_window_days: float | None = None,
+    daily: bool = True,
+    daily_stat: DailyStat = "mean",
+) -> tuple[RecoveryAnalysis | None, list[DailyAggregate]]:
+    valid = [r for r in records if r.status == "ok" and r.score is not None]
+    if not valid:
+        return None, []
+    times = [r.timestamp for r in valid]
+    scores = [r.score for r in valid if r.score is not None]
+    if daily:
+        aggs = aggregate_by_day(times, scores, stat=daily_stat)
+        if trend_window_days is not None:
+            win_times, win_scores = _filter_raw_trend_window(times, scores, trend_window_days)
+            fit_aggs = aggregate_by_day(win_times, win_scores, stat=daily_stat)
+        else:
+            fit_aggs = aggs
+        if len(fit_aggs) < 2:
+            return None, aggs
+        analysis = fit_recovery_analysis(
+            [a.timestamp for a in fit_aggs],
+            [a.value for a in fit_aggs],
+            model=trend_model,
+            clearance_threshold=clearance_threshold,
+            obs_counts=[a.count for a in fit_aggs],
+            obs_std_devs=[a.std_dev for a in fit_aggs],
+        )
+        return analysis, aggs
+    if len(valid) < 2:
+        return None, []
+    analysis = fit_recovery_analysis(
+        times,
+        scores,
+        model=trend_model,
+        clearance_threshold=clearance_threshold,
+        trend_window_days=trend_window_days,
+    )
+    return analysis, []
 
 
 def _compute_records_trend(
@@ -669,10 +760,31 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--trend-model",
+        choices=("linear", "auto", "gp", "exp-decay", "hinge-linear"),
+        default="linear",
+        help=(
+            "Trend / recovery model for summary and timeline plot: 'linear' (OLS + Fieller "
+            "cone, default), 'auto' (Matérn-3/2 GP smoother + BIC-gated exponential recovery "
+            "once a multi-day downslope is supported), 'gp' (GP smoother only), 'exp-decay' "
+            "(BIC-gated segmented exponential decay), or 'hinge-linear' (BIC-gated segmented "
+            "linear decline to 0.0)"
+        ),
+    )
+    parser.add_argument(
+        "--clearance-threshold",
+        type=_clearance_threshold_float,
+        default=DEFAULT_CLEARANCE_THRESHOLD,
+        help=(
+            "Target score threshold for exponential decay clearance projection "
+            f"(default: {DEFAULT_CLEARANCE_THRESHOLD})"
+        ),
+    )
+    parser.add_argument(
         "--trend-window",
         type=_positive_float,
         default=None,
-        help="Optional trailing window in days for linear trend fitting (default: all data)",
+        help="Optional trailing window in days for trend fitting (default: all data)",
     )
     parser.add_argument(
         "--no-trend",
@@ -817,28 +929,40 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     use_daily = not args.no_daily
     daily_stat: DailyStat = args.daily_stat if args.daily_stat is not None else "mean"
+    trend_model: TrendModel = args.trend_model
+    clearance_threshold: float = args.clearance_threshold
+    analysis: RecoveryAnalysis | None = None
     trend: LinearTrend | None = None
     daily_aggs: list[DailyAggregate] = []
+
     if use_daily:
-        computed_trend, daily_aggs = _compute_records_trend(
+        computed_analysis, daily_aggs = _compute_records_analysis(
             records,
+            trend_model=trend_model,
+            clearance_threshold=clearance_threshold,
             trend_window_days=args.trend_window,
             daily=True,
             daily_stat=daily_stat,
         )
         _print_daily_summary(daily_aggs, daily_stat)
         if not args.no_trend:
-            trend = computed_trend
+            analysis = computed_analysis
     elif not args.no_trend:
-        trend, _ = _compute_records_trend(
+        analysis, _ = _compute_records_analysis(
             records,
+            trend_model=trend_model,
+            clearance_threshold=clearance_threshold,
             trend_window_days=args.trend_window,
             daily=False,
             daily_stat=daily_stat,
         )
 
-    if trend is not None:
-        print(f"\n{format_trend_summary(trend)}")
+    if analysis is not None:
+        trend = analysis.linear
+        if trend_model == "linear":
+            print(f"\n{format_trend_summary(trend)}")
+        else:
+            print(f"\n{format_recovery_summary(analysis)}")
     elif not args.no_trend and use_daily:
         valid_ok = sum(1 for r in records if r.status == "ok" and r.score is not None)
         if valid_ok >= 2 and len(daily_aggs) < 2:
@@ -861,6 +985,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         forecast_days=args.forecast_days,
         trend_window_days=args.trend_window,
         precomputed_trend=trend,
+        precomputed_analysis=analysis if trend_model != "linear" else None,
+        trend_model=trend_model,
+        clearance_threshold=clearance_threshold,
         daily=use_daily,
         daily_stat=daily_stat,
     ):

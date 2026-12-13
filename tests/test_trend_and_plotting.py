@@ -529,14 +529,21 @@ def test_trend_window_with_fewer_than_two_days_draws_no_trend(
         trend_window_days: float | None = None,
         confidence: float = 0.95,
         precomputed_trend: object = None,
+        precomputed_analysis: object = None,
         allow_refit: bool = True,
         no_trend_subtitle: str | None = None,
+        trend_model: str = "linear",
+        clearance_threshold: float = 0.2,
+        obs_counts: list[int] | None = None,
+        obs_std_devs: list[float | None] | None = None,
         title: str = "Right Eye Duction Score Time Series",
         raw_points: list[tuple[datetime, float]] | None = None,
         spread_bars: list[tuple[float, float]] | None = None,
         point_label: str = "Measurements",
     ) -> object:
         assert precomputed_trend is None
+        assert precomputed_analysis is None
+        assert trend_model == "linear"
         res = real_plot_timeline(
             timestamps,
             scores,
@@ -546,8 +553,13 @@ def test_trend_window_with_fewer_than_two_days_draws_no_trend(
             trend_window_days=trend_window_days,
             confidence=confidence,
             precomputed_trend=None,
+            precomputed_analysis=None,
             allow_refit=allow_refit,
             no_trend_subtitle=no_trend_subtitle,
+            trend_model="linear",
+            clearance_threshold=clearance_threshold,
+            obs_counts=obs_counts,
+            obs_std_devs=obs_std_devs,
             title=title,
             raw_points=raw_points,
             spread_bars=spread_bars,
