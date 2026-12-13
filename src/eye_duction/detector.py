@@ -36,7 +36,7 @@ register_heif_opener()
 
 MODEL_URL = (
     "https://storage.googleapis.com/mediapipe-models/face_landmarker/"
-    "face_landmarker/float16/latest/face_landmarker.task"
+    "face_landmarker/float16/1/face_landmarker.task"
 )
 DEFAULT_CACHE_MODEL_PATH = Path.home() / ".cache" / "eye-duction" / "face_landmarker.task"
 
