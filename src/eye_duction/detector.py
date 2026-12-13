@@ -53,11 +53,31 @@ MeasurementMode = Literal["axial", "sideways"]
 _SIDEWAYS_MIN_VALID_RAYS = 3
 _SIDEWAYS_MIN_RAY_SPAN_PX = 2.0
 _SIDEWAYS_MIN_EYE_WIDTH_PX = 80.0
-_SIDEWAYS_MIN_YAW_DEG = -15.0
+_SIDEWAYS_WRONG_WAY_YAW_DEG = -15.0
+DEFAULT_SIDEWAYS_MIN_YAW_DEG = 25.0
+DEFAULT_SIDEWAYS_MAX_PITCH_DEG = 15.0
 
 
 class DetectionError(RuntimeError):
     """Raised when the eye or its key landmarks cannot be reliably detected."""
+
+
+class PoseSkippedError(DetectionError):
+    """Raised when a photo fails sideways head-pose gating (recorded as status='skipped')."""
+
+    def __init__(
+        self,
+        reason: str,
+        *,
+        head_pose: HeadPose | None,
+        eye_width_px: float,
+        full_face: bool,
+    ) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.head_pose = head_pose
+        self.eye_width_px = eye_width_px
+        self.full_face = full_face
 
 
 @dataclass(frozen=True)
@@ -805,6 +825,8 @@ class RightEyeDetector:
         *,
         calibration: Calibration | None = None,
         mode: MeasurementMode = "axial",
+        min_yaw_deg: float | None = None,
+        max_pitch_deg: float | None = None,
     ) -> EyeDetectionResult:
         """Analyze an RGB image array and return refined eye geometry and duction score."""
         h, w = rgb.shape[:2]
@@ -815,15 +837,53 @@ class RightEyeDetector:
         if mp_eye_width < 15.0:
             raise DetectionError(f"Detected eye width too small ({mp_eye_width:.1f} px)")
         if mode == "sideways":
+            # Check head pose BEFORE eye width so wrong-way photos (where the tested eye is
+            # foreshortened on the far side of the face) report the real pose cause.
+            if head_pose is not None:
+                if head_pose.yaw_deg <= _SIDEWAYS_WRONG_WAY_YAW_DEG:
+                    raise PoseSkippedError(
+                        f"head turned the wrong way (yaw {head_pose.yaw_deg:+.1f} deg)",
+                        head_pose=head_pose,
+                        eye_width_px=mp_eye_width,
+                        full_face=full_face,
+                    )
+                if (
+                    min_yaw_deg is not None
+                    and min_yaw_deg > 0.0
+                    and head_pose.yaw_deg < min_yaw_deg
+                ):
+                    raise PoseSkippedError(
+                        f"head not turned enough (yaw {head_pose.yaw_deg:+.1f} deg "
+                        f"< {min_yaw_deg:g} deg)",
+                        head_pose=head_pose,
+                        eye_width_px=mp_eye_width,
+                        full_face=full_face,
+                    )
+                if (
+                    max_pitch_deg is not None
+                    and max_pitch_deg > 0.0
+                    and abs(head_pose.pitch_deg) > max_pitch_deg
+                ):
+                    raise PoseSkippedError(
+                        f"head pitched (pitch {head_pose.pitch_deg:+.1f} deg; "
+                        f"limit +/-{max_pitch_deg:g} deg)",
+                        head_pose=head_pose,
+                        eye_width_px=mp_eye_width,
+                        full_face=full_face,
+                    )
+            elif (min_yaw_deg is not None and min_yaw_deg > 0.0) or (
+                max_pitch_deg is not None and max_pitch_deg > 0.0
+            ):
+                raise PoseSkippedError(
+                    "head pose unavailable for sideways pose check",
+                    head_pose=None,
+                    eye_width_px=mp_eye_width,
+                    full_face=full_face,
+                )
             if mp_eye_width < _SIDEWAYS_MIN_EYE_WIDTH_PX:
                 raise DetectionError(
                     f"Detected eye width too small for sideways mode ({mp_eye_width:.1f} px "
                     f"< {_SIDEWAYS_MIN_EYE_WIDTH_PX:.0f} px)"
-                )
-            if head_pose is not None and head_pose.yaw_deg < _SIDEWAYS_MIN_YAW_DEG:
-                raise DetectionError(
-                    f"Head turned away from tested eye (yaw {head_pose.yaw_deg:+.1f} deg "
-                    f"< {_SIDEWAYS_MIN_YAW_DEG:.0f} deg)"
                 )
 
         cx = (mp_lat.x + mp_med.x) / 2.0

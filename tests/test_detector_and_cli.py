@@ -14,6 +14,7 @@ import pytest
 from eye_duction.cli import build_parser, main, process_directory
 from eye_duction.detector import (
     DetectionError,
+    PoseSkippedError,
     RightEyeDetector,
     calibrate_from_references,
     load_image_rgb,
@@ -108,9 +109,14 @@ def test_cli_end_to_end_calibrated(tmp_path: Path) -> None:
 
 def test_cli_max_yaw_excludes_turned_photos(tmp_path: Path) -> None:
     """Photos exceeding --max-yaw are marked excluded_yaw in CSV while straight photos stay ok."""
+    from PIL import Image
+
     input_dir = tmp_path / "images"
     input_dir.mkdir()
-    shutil.copy2(STRAIGHT_REF, input_dir / STRAIGHT_REF.name)
+    # Re-encode STRAIGHT_REF as JPEG so it is a distinct input photo (not excluded as ref hash)
+    Image.fromarray(load_image_rgb(STRAIGHT_REF)).save(
+        input_dir / "straight_input.jpg", format="JPEG", quality=95
+    )
     shutil.copy2(SAMPLE_IMAGE, input_dir / SAMPLE_IMAGE.name)
 
     out_csv = tmp_path / "measurements.csv"
@@ -134,15 +140,15 @@ def test_cli_max_yaw_excludes_turned_photos(tmp_path: Path) -> None:
     )
     assert exit_code == 0
     assert out_csv.is_file()
-    assert (overlay_dir / "STRAIGHT_overlay.png").is_file()
+    assert (overlay_dir / "straight_input_overlay.png").is_file()
     assert (overlay_dir / "IMG_5100_overlay.png").is_file()
     assert plot_path.is_file()
 
     with out_csv.open(encoding="utf-8") as f:
         by_name = {r["filename"]: r for r in csv.DictReader(f)}
-    assert by_name["STRAIGHT.png"]["status"] == "ok"
-    assert by_name["STRAIGHT.png"]["full_face"] == "true"
-    assert abs(float(by_name["STRAIGHT.png"]["head_yaw_deg"])) < 3.0
+    assert by_name["straight_input.jpg"]["status"] == "ok"
+    assert by_name["straight_input.jpg"]["full_face"] == "true"
+    assert abs(float(by_name["straight_input.jpg"]["head_yaw_deg"])) < 3.0
 
     assert by_name["IMG_5100.png"]["status"] == "excluded_yaw"
     assert "exceeds --max-yaw" in by_name["IMG_5100.png"]["error"]
@@ -254,9 +260,14 @@ def test_sideways_mode_fixtures_and_wb_invariance() -> None:
 
 def test_cli_sideways_mode_end_to_end(tmp_path: Path) -> None:
     """CLI --mode sideways writes mode/conjunctiva_gap_mm to CSV, overlays, and timeline plot."""
+    from PIL import Image
+
     input_dir = tmp_path / "images"
     input_dir.mkdir()
-    shutil.copy2(STRAIGHT_REF, input_dir / STRAIGHT_REF.name)
+    # Re-encode STRAIGHT_REF so it isn't excluded as a calibration reference hash
+    Image.fromarray(load_image_rgb(STRAIGHT_REF)).save(
+        input_dir / "straight_copy.jpg", format="JPEG", quality=95
+    )
     shutil.copy2(SAMPLE_IMAGE, input_dir / SAMPLE_IMAGE.name)
 
     out_csv = tmp_path / "measurements.csv"
@@ -268,6 +279,8 @@ def test_cli_sideways_mode_end_to_end(tmp_path: Path) -> None:
             str(input_dir),
             "--mode",
             "sideways",
+            "--min-yaw",
+            "0",
             "--reference-dir",
             str(FIXTURES_DIR),
             "--output",
@@ -280,21 +293,79 @@ def test_cli_sideways_mode_end_to_end(tmp_path: Path) -> None:
     )
     assert exit_code == 0
     assert out_csv.is_file()
-    assert (overlay_dir / "STRAIGHT_overlay.png").is_file()
+    assert (overlay_dir / "straight_copy_overlay.png").is_file()
     assert (overlay_dir / "IMG_5100_overlay.png").is_file()
     assert plot_path.is_file()
 
     with out_csv.open(encoding="utf-8") as f:
         by_name = {r["filename"]: r for r in csv.DictReader(f)}
 
-    assert by_name["STRAIGHT.png"]["mode"] == "sideways"
-    assert by_name["STRAIGHT.png"]["status"] == "ok"
-    assert float(by_name["STRAIGHT.png"]["conjunctiva_gap_mm"]) >= 3.0
-    assert float(by_name["STRAIGHT.png"]["score"]) >= 3.4
+    assert by_name["straight_copy.jpg"]["mode"] == "sideways"
+    assert by_name["straight_copy.jpg"]["status"] == "ok"
+    assert float(by_name["straight_copy.jpg"]["conjunctiva_gap_mm"]) >= 3.0
+    assert float(by_name["straight_copy.jpg"]["score"]) >= 3.4
 
     assert by_name["IMG_5100.png"]["mode"] == "sideways"
     assert by_name["IMG_5100.png"]["status"] == "ok"
     assert 0.2 <= float(by_name["IMG_5100.png"]["conjunctiva_gap_mm"]) <= 1.5
+
+
+def test_sideways_excludes_reference_files_and_skips_under_turned(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Calibration references (same path or hash) are excluded; under-turned shots are skipped."""
+    input_dir = tmp_path / "images"
+    input_dir.mkdir()
+    # Exact byte copy of STRAIGHT_REF under a different filename -> excluded by content hash
+    shutil.copy2(STRAIGHT_REF, input_dir / "copied_straight.png")
+    shutil.copy2(OTHER_EYE_REF, input_dir / OTHER_EYE_REF.name)
+    shutil.copy2(SAMPLE_IMAGE, input_dir / SAMPLE_IMAGE.name)  # yaw ~ +11.5 < default 25
+
+    out_csv = tmp_path / "measurements.csv"
+    exit_code = main(
+        [
+            str(input_dir),
+            "--mode",
+            "sideways",
+            "--reference-dir",
+            str(FIXTURES_DIR),
+            "--no-overlays",
+            "--output",
+            str(out_csv),
+        ]
+    )
+    assert exit_code == 0
+    captured = capsys.readouterr().out
+    assert "Counts: 0 measured, 1 skipped, 0 error(s)" in captured
+
+    with out_csv.open(encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    # Both calibration references excluded; only IMG_5100 remains as status=skipped
+    assert len(rows) == 1
+    assert rows[0]["filename"] == "IMG_5100.png"
+    assert rows[0]["status"] == "skipped"
+    assert "head not turned enough" in rows[0]["error"]
+    assert rows[0]["score"] == ""
+    assert float(rows[0]["head_yaw_deg"]) > 5.0
+
+
+def test_cli_rejects_sideways_pose_flags_in_axial_mode(tmp_path: Path) -> None:
+    """--min-yaw and --max-pitch are rejected in axial mode and with invalid values."""
+    for bad_args in (
+        [str(tmp_path), "--mode", "axial", "--min-yaw", "20"],
+        [str(tmp_path), "--mode", "axial", "--max-pitch", "10"],
+        [str(tmp_path), "--mode", "sideways", "--min-yaw", "-5"],
+        [str(tmp_path), "--mode", "sideways", "--max-pitch", "-1"],
+    ):
+        with pytest.raises(SystemExit) as exc_info:
+            main(bad_args)
+        assert exc_info.value.code == 2
+
+    with pytest.raises(ValueError, match="sideways mode"):
+        process_directory(tmp_path, mode="axial", min_yaw_deg=20.0)
+    with pytest.raises(ValueError, match="sideways mode"):
+        process_directory(tmp_path, mode="axial", max_pitch_deg=15.0)
 
 
 @pytest.mark.parametrize("bad_ratio", ["0", "-0.3", "nan", "inf"])
@@ -342,7 +413,57 @@ def test_sideways_mode_rejects_occluded_or_unrefined_eye(
         with pytest.raises(DetectionError, match="eye width too small"):
             detector.detect_rgb(rgb, mode="sideways")
 
-        # 2. Head turned strongly away from tested eye (negative yaw)
+        # 2. Head turned wrong way (even with small foreshortened eye width!) -> PoseSkippedError
+        monkeypatch.setattr(
+            detector,
+            "_detect_coarse_landmarks",
+            lambda _rgb: (
+                Point2D(100.0, 100.0),
+                Point2D(146.0, 100.0),
+                Point2D(123.0, 100.0),
+                10.0,
+                True,
+                HeadPose(yaw_deg=-35.0, pitch_deg=1.0, roll_deg=0.0),
+            ),
+        )
+        with pytest.raises(PoseSkippedError, match="head turned the wrong way") as wrong_exc:
+            detector.detect_rgb(rgb, mode="sideways", min_yaw_deg=25.0, max_pitch_deg=15.0)
+        assert wrong_exc.value.head_pose is not None
+        assert wrong_exc.value.head_pose.yaw_deg == -35.0
+
+        # 3. Under-turned boundary (yaw 24.9 < 25) -> PoseSkippedError
+        monkeypatch.setattr(
+            detector,
+            "_detect_coarse_landmarks",
+            lambda _rgb: (
+                Point2D(100.0, 100.0),
+                Point2D(220.0, 100.0),
+                Point2D(160.0, 100.0),
+                25.0,
+                True,
+                HeadPose(yaw_deg=24.9, pitch_deg=0.0, roll_deg=0.0),
+            ),
+        )
+        with pytest.raises(PoseSkippedError, match="head not turned enough"):
+            detector.detect_rgb(rgb, mode="sideways", min_yaw_deg=25.0, max_pitch_deg=15.0)
+
+        # 4. Over-pitched boundary (|pitch| 15.1 > 15) -> PoseSkippedError
+        monkeypatch.setattr(
+            detector,
+            "_detect_coarse_landmarks",
+            lambda _rgb: (
+                Point2D(100.0, 100.0),
+                Point2D(220.0, 100.0),
+                Point2D(160.0, 100.0),
+                25.0,
+                True,
+                HeadPose(yaw_deg=35.0, pitch_deg=-15.1, roll_deg=0.0),
+            ),
+        )
+        with pytest.raises(PoseSkippedError, match="head pitched"):
+            detector.detect_rgb(rgb, mode="sideways", min_yaw_deg=25.0, max_pitch_deg=15.0)
+
+        # 5. Missing head pose when pose gating is active -> PoseSkippedError
         monkeypatch.setattr(
             detector,
             "_detect_coarse_landmarks",
@@ -352,11 +473,11 @@ def test_sideways_mode_rejects_occluded_or_unrefined_eye(
                 Point2D(160.0, 100.0),
                 25.0,
                 False,
-                HeadPose(yaw_deg=-35.0, pitch_deg=0.0, roll_deg=0.0),
+                None,
             ),
         )
-        with pytest.raises(DetectionError, match="turned away"):
-            detector.detect_rgb(rgb, mode="sideways")
+        with pytest.raises(PoseSkippedError, match="head pose unavailable"):
+            detector.detect_rgb(rgb, mode="sideways", min_yaw_deg=25.0, max_pitch_deg=15.0)
 
         # Restore real coarse landmarks, then simulate failed pupil & oblique iris fits
         monkeypatch.setattr(detector, "_detect_coarse_landmarks", real_coarse)

@@ -17,7 +17,7 @@ from eye_duction.cli import (
     build_parser,
     write_timeline_plot,
 )
-from eye_duction.plotting import format_trend_summary, plot_timeline
+from eye_duction.plotting import PosePoint, format_trend_summary, plot_timeline
 from eye_duction.trend import DailyStat, aggregate_by_day, fit_linear_trend, student_t_critical
 
 _BASE_DT = datetime(2026, 12, 1, 7, 0, 0, tzinfo=UTC)
@@ -535,6 +535,10 @@ def test_trend_window_with_fewer_than_two_days_draws_no_trend(
         raw_points: list[tuple[datetime, float]] | None = None,
         spread_bars: list[tuple[float, float]] | None = None,
         point_label: str = "Measurements",
+        pose_points: list[PosePoint] | None = None,
+        show_pose_panel: bool = False,
+        min_yaw_deg: float | None = None,
+        max_pitch_deg: float | None = None,
     ) -> object:
         assert precomputed_trend is None
         res = real_plot_timeline(
@@ -552,6 +556,10 @@ def test_trend_window_with_fewer_than_two_days_draws_no_trend(
             raw_points=raw_points,
             spread_bars=spread_bars,
             point_label=point_label,
+            pose_points=pose_points,
+            show_pose_panel=show_pose_panel,
+            min_yaw_deg=min_yaw_deg,
+            max_pitch_deg=max_pitch_deg,
         )
         captured.append((res, allow_refit, no_trend_subtitle))
         return res
@@ -566,6 +574,129 @@ def test_trend_window_with_fewer_than_two_days_draws_no_trend(
     assert returned_trend is None
     assert allow_refit is False
     assert isinstance(subtitle, str) and "--trend-window" in subtitle
+
+
+def test_pose_panel_renders_accepted_and_skipped_points_and_respects_toggle(
+    tmp_path: Path,
+) -> None:
+    """Sideways pose panel renders taller 2-panel chart with skipped shots; toggle disables it."""
+    from PIL import Image
+
+    recs = [
+        # Old skipped photo from a year earlier must not break rendering
+        TimeSeriesRecord(
+            timestamp=datetime(2025, 4, 17, 8, 14, tzinfo=UTC),
+            timestamp_source="exif",
+            filename="old_straight.png",
+            status="skipped",
+            error="head not turned enough (yaw +11.5 deg < 25 deg)",
+            score=None,
+            score_raw=None,
+            pupil_rel_pos=None,
+            conjunctiva_score=None,
+            lateral_sclera_px=None,
+            lateral_sclera_ratio=None,
+            lateral_sclera_area_ratio=None,
+            eye_width_px=200.0,
+            iris_radius_px=None,
+            head_yaw_deg=11.5,
+            head_pitch_deg=-4.1,
+            head_roll_deg=0.0,
+            full_face=False,
+            pupil_refined=None,
+            iris_refined=None,
+            lateral_canthus_refined=None,
+            medial_canthus_refined=None,
+            mode="sideways",
+            conjunctiva_gap_mm=None,
+        ),
+        # Three active days with both accepted and skipped (wrong-way) shots
+        *[
+            TimeSeriesRecord(
+                timestamp=datetime(2026, 12, 8 + d, 14, 0, tzinfo=UTC),
+                timestamp_source="filename",
+                filename=f"ok_{d}.jpg",
+                status="ok",
+                error="",
+                score=1.1 + 0.2 * d,
+                score_raw=1.1 + 0.2 * d,
+                pupil_rel_pos=None,
+                conjunctiva_score=1.1 + 0.2 * d,
+                lateral_sclera_px=5.0,
+                lateral_sclera_ratio=0.1,
+                lateral_sclera_area_ratio=None,
+                eye_width_px=130.0,
+                iris_radius_px=28.0,
+                head_yaw_deg=30.0 + 4.0 * d,
+                head_pitch_deg=-2.0 + 3.0 * d,
+                head_roll_deg=1.0,
+                full_face=True,
+                pupil_refined=True,
+                iris_refined=True,
+                lateral_canthus_refined=False,
+                medial_canthus_refined=False,
+                mode="sideways",
+                conjunctiva_gap_mm=1.0,
+            )
+            for d in range(3)
+        ],
+        TimeSeriesRecord(
+            timestamp=datetime(2026, 12, 9, 14, 1, tzinfo=UTC),
+            timestamp_source="filename",
+            filename="wrong_way.jpg",
+            status="skipped",
+            error="head turned the wrong way (yaw -38.6 deg)",
+            score=None,
+            score_raw=None,
+            pupil_rel_pos=None,
+            conjunctiva_score=None,
+            lateral_sclera_px=None,
+            lateral_sclera_ratio=None,
+            lateral_sclera_area_ratio=None,
+            eye_width_px=43.0,
+            iris_radius_px=None,
+            head_yaw_deg=-38.6,
+            head_pitch_deg=1.7,
+            head_roll_deg=0.0,
+            full_face=True,
+            pupil_refined=None,
+            iris_refined=None,
+            lateral_canthus_refined=None,
+            medial_canthus_refined=None,
+            mode="sideways",
+            conjunctiva_gap_mm=None,
+        ),
+    ]
+
+    with_panel = tmp_path / "with_pose.png"
+    without_panel = tmp_path / "without_pose.png"
+    assert write_timeline_plot(recs, with_panel, mode="sideways", show_pose_panel=True)
+    assert write_timeline_plot(recs, without_panel, mode="sideways", show_pose_panel=False)
+
+    with Image.open(with_panel) as im_with, Image.open(without_panel) as im_without:
+        assert im_with.height > im_without.height
+
+    # Direct plot_timeline call with explicit PosePoint list and custom min_yaw_deg
+    direct_path = tmp_path / "direct_pose.png"
+    pts = [
+        PosePoint(datetime(2026, 12, 8, 14, 0, tzinfo=UTC), yaw_deg=32.0, pitch_deg=1.0, score=1.1),
+        PosePoint(
+            datetime(2026, 12, 9, 14, 0, tzinfo=UTC), yaw_deg=-36.0, pitch_deg=2.0, skipped=True
+        ),
+        PosePoint(
+            datetime(2026, 12, 10, 14, 0, tzinfo=UTC), yaw_deg=38.0, pitch_deg=5.0, score=1.4
+        ),
+    ]
+    plot_timeline(
+        [datetime(2026, 12, 8, 14, 0, tzinfo=UTC), datetime(2026, 12, 10, 14, 0, tzinfo=UTC)],
+        [1.1, 1.4],
+        direct_path,
+        pose_points=pts,
+        show_pose_panel=True,
+        min_yaw_deg=20.0,
+        max_pitch_deg=15.0,
+    )
+    assert direct_path.is_file() and direct_path.stat().st_size > 5000
 
 
 def test_aggregate_by_day_validation() -> None:

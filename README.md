@@ -60,7 +60,7 @@ This writes:
 ### Measurement Modes
 
 - **`--mode axial` (default):** Frontal full-face mode that projects the pupil center onto the lateral-to-medial canthus axis $\overrightarrow{LM}$ (`0.0` = `OTHER_EYE`, `4.0` = `STRAIGHT`). Use `--max-yaw` to exclude shots where your head turned off-axis.
-- **`--mode sideways`:** Oblique "look-at-camera" mode (analogous to the clinical Kestenbaum limbus test) for photos where you turn your head ~35–45° away while keeping the tested eye aimed toward the camera lens. It fits an oblique-tolerant iris circle (up to `0.30 * W`), white-balances the eye ROI against the always-visible medial sclera, and measures visible lateral conjunctiva along 9 equator rays using Two-Valley topology (limbus trough → cool sclera hill → lateral canthus trough). Dividing by the face-on iris diameter `2r` cancels distance and oblique eye-width foreshortening, giving an estimated millimeter readout (`11.7 * gap / (2r)`) and a `0.0`–`4.0` score anchored at `0 mm` (`0.0`) and your `STRAIGHT.*` reference (`4.0`).
+- **`--mode sideways`:** Oblique "look-at-camera" mode (analogous to the clinical Kestenbaum limbus test) for photos where you turn your head ~30–45° away from the right eye while keeping it aimed toward a fixed front target. It gates shots on head pose (`--min-yaw`, default `25°`; `--max-pitch`, default `15°`; pass `0` to disable either) so wrong-way, straight-on, and overly pitched photos stay in `measurements.csv` as `status=skipped` with an explicit reason instead of polluting the series. Calibration reference files (`STRAIGHT.*`, `OTHER_EYE.*` matched by resolved path or content hash) are automatically excluded from the time series. Accepted shots fit an oblique-tolerant iris circle (up to `0.30 * W`), white-balance the eye ROI against the medial sclera, and measure visible lateral conjunctiva along 9 equator rays using Two-Valley topology. Dividing by the face-on iris diameter `2r` cancels distance and oblique eye-width foreshortening, giving an estimated millimeter readout (`11.7 * gap / (2r)`) and a `0.0`–`4.0` score anchored at `0 mm` (`0.0`) and your `STRAIGHT.*` reference (`4.0`). By default, sideways timeline charts also include a shared-axis head-pose panel beneath the score panel (`--no-pose-panel` to disable) showing yaw, pitch, the accepted yaw band, and skipped photos as hollow markers.
 
 ### Calibration
 
@@ -96,10 +96,20 @@ uv run eye-duction images --mirrored
 
 Run `uv run eye-duction --help` for all options.
 
-### Photo Capture Tips
+### Sideways Capture Setup & Photo Tips
 
-- **For frontal (`--mode axial`) photos:** Keep your full face in frame (both eyes visible, like `tests/fixtures/STRAIGHT.png` and `OTHER_EYE.png`) and face the camera straight on rather than turning your head toward the direction of gaze. Full-face framing gives both more accurate canthus detection and more reliable head-pose estimates compared to tight single-eye close-ups. Use `head_yaw_deg` in the CSV (or `--max-yaw`) to spot or filter off-axis shots. In unmirrored photos, positive `head_yaw_deg` indicates the head is turned toward the subject's left (nose pointing right in the image) and negative indicates a turn toward the subject's right; `--mirrored` flips the sign, while `--max-yaw` filters on `abs(head_yaw_deg)` and keeps photos without an estimated pose as `ok`.
-- **For oblique (`--mode sideways`) photos:** Turn your head ~35–45° toward your left (past your current maximal abduction) and look at the camera lens — or turn ~30–35° and look as far to your right as you comfortably can — keeping the tested eye close and sharp in frame (~120+ px eye width). Keep the same turn/gaze protocol across days for consistent tracking.
+Sideways mode mirrors the bedside duction exam with the roles swapped: the visual target stays fixed while your head turns, so head yaw approximates the gaze angle your eye is asked to reach. For reproducible daily numbers:
+
+- **Fixed target:** Place a clear gaze target (e.g., your webcam lens or a phone propped against the monitor) at roughly eye level.
+- **Stable torso:** Keep your shoulders/chest square and still (e.g., against the desk edge) so only your head turns.
+- **Head turn direction:** Turn your head **away from the right eye** (toward your **left**, exposing the right side of your face / positive yaw, ~`30–45°`) as far as comfortable past your abduction limit while keeping your eyes locked on the target. Take 2–4 shots per sitting.
+- **Consistent framing & lighting:** Keep camera distance (~100+ px eye width) and room lighting consistent across days; macOS Photo Booth filenames supply capture timestamps automatically.
+- **Pose gating & skip reasons:** In sideways mode, photos are skipped (recorded as `status=skipped` in `measurements.csv` and shown as hollow markers on the pose panel) when:
+  - `head turned the wrong way (yaw <= -15 deg)` — head turned toward the right side, hiding the right eye;
+  - `head not turned enough (yaw < --min-yaw)` — straight-on or under-turned shot (default `--min-yaw 25`);
+  - `head pitched (|pitch| > --max-pitch)` — chin tilted too far up or down (default `--max-pitch 15`).
+- **Reading the head-pose panel:** The companion panel underneath the sideways timeline shows each shot's yaw (also encoded by dot color above) and pitch against the shaded accepted yaw band so you can see whether a day's score shift coincided with a larger or smaller head turn.
+- **For frontal (`--mode axial`) photos:** Keep your full face in frame (both eyes visible, like `tests/fixtures/STRAIGHT.png` and `OTHER_EYE.png`) and face the camera straight on rather than turning your head toward the direction of gaze. Use `head_yaw_deg` in the CSV (or `--max-yaw`) to spot or filter off-axis shots. In unmirrored photos, positive `head_yaw_deg` indicates the head is turned toward the subject's left (nose pointing right in the image) and negative indicates a turn toward the subject's right; `--mirrored` flips the sign.
 
 ## Development
 

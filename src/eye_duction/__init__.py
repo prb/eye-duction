@@ -1,10 +1,13 @@
 """Eye abduction measurement from time-series selfie images."""
 
 from eye_duction.detector import (
+    DEFAULT_SIDEWAYS_MAX_PITCH_DEG,
+    DEFAULT_SIDEWAYS_MIN_YAW_DEG,
     DetectionError,
     EquatorRaySpan,
     EyeDetectionResult,
     MeasurementMode,
+    PoseSkippedError,
     RightEyeDetector,
     SidewaysDetectionDetails,
     calibrate_from_references,
@@ -32,6 +35,7 @@ from eye_duction.metadata import (
 )
 from eye_duction.plotting import (
     DEFAULT_FORECAST_DAYS,
+    PosePoint,
     format_forecast_text,
     format_trend_summary,
     plot_timeline,
@@ -49,6 +53,8 @@ from eye_duction.trend import (
 
 __all__ = [
     "DEFAULT_FORECAST_DAYS",
+    "DEFAULT_SIDEWAYS_MAX_PITCH_DEG",
+    "DEFAULT_SIDEWAYS_MIN_YAW_DEG",
     "DEFAULT_STRAIGHT_AHEAD_RATIO",
     "DEFAULT_STRAIGHT_GAP_OVER_2R",
     "MEAN_CORNEAL_DIAMETER_MM",
@@ -66,6 +72,8 @@ __all__ = [
     "LinearTrend",
     "MeasurementMode",
     "Point2D",
+    "PosePoint",
+    "PoseSkippedError",
     "RightEyeDetector",
     "SidewaysDetectionDetails",
     "SidewaysMeasurement",
