@@ -1,0 +1,349 @@
+"""Unit and Hypothesis property-based tests for GP smoother and AICc-gated recovery curves."""
+
+from __future__ import annotations
+
+import math
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
+
+from eye_duction.cli import TimeSeriesRecord, build_parser, write_timeline_plot
+from eye_duction.plotting import format_recovery_summary, plot_timeline
+from eye_duction.recovery import (
+    TrendModel,
+    fit_gp_trend,
+    fit_recovery_analysis,
+    fit_segmented_recovery,
+    normal_critical,
+)
+
+_BASE_DT = datetime(2026, 12, 8, 12, 0, 0, tzinfo=UTC)
+
+
+def _make_ts(days: list[float], origin: datetime = _BASE_DT) -> list[datetime]:
+    return [origin + timedelta(days=d) for d in days]
+
+
+@pytest.mark.parametrize(
+    ("confidence", "expected"),
+    [
+        (0.68, 0.9944579),
+        (0.90, 1.6448536),
+        (0.95, 1.9599640),
+        (0.99, 2.5758293),
+    ],
+)
+def test_normal_critical_matches_standard_values(confidence: float, expected: float) -> None:
+    assert math.isclose(normal_critical(confidence), expected, rel_tol=1e-5, abs_tol=1e-5)
+
+
+def test_five_day_current_series_does_not_hallucinate_recovery() -> None:
+    """On a noisy 5-day series with a 1-day dip, auto must not fabricate a turnaround."""
+    days = [0.0, 0.9, 2.0, 3.1, 4.3]
+    scores = [1.06, 1.31, 1.13, 1.72, 1.33]
+    counts = [1, 3, 2, 2, 2]
+    sds: list[float | None] = [None, 0.08, 0.44, 0.11, 0.11]
+
+    analysis = fit_recovery_analysis(
+        _make_ts(days),
+        scores,
+        model="auto",
+        obs_counts=counts,
+        obs_std_devs=sds,
+    )
+    assert analysis is not None
+    assert analysis.phase == "plateau"
+    assert analysis.recovery is None
+    assert analysis.gp is not None
+    # GP posterior mean at the end should stay calm near the data mean (~1.3), not shoot up
+    assert 0.9 <= analysis.gp.predict(days[-1]) <= 1.7
+    summary = format_recovery_summary(analysis)
+    assert "Projected <=0.2: N/A" in summary
+    assert "plateau" in summary
+
+
+def test_worsening_series_with_final_dip_never_triggers_recovery() -> None:
+    """A rising series with a single-day dip at the end must stay non-recovering."""
+    days = [float(i) for i in range(7)]
+    scores = [0.8, 1.05, 1.3, 1.55, 1.8, 2.05, 1.9]
+
+    phase, fit, _ = fit_segmented_recovery(_make_ts(days), scores, family="exp-decay")
+    assert phase in ("worsening", "plateau")
+    assert fit is None
+
+
+def test_noisy_plateau_does_not_false_trigger_recovery() -> None:
+    """Oscillating plateau with a minor late dip must not clear the AICc gate."""
+    days = [float(i) for i in range(9)]
+    scores = [1.35, 1.50, 1.25, 1.45, 1.52, 1.38, 1.32, 1.28, 1.24]
+
+    phase, fit, _ = fit_segmented_recovery(_make_ts(days), scores, family="exp-decay")
+    assert phase == "plateau"
+    assert fit is None
+
+
+def test_plateau_then_exponential_recovery_is_detected_accurately() -> None:
+    """Genuine plateau followed by multi-day exponential decay activates recovery."""
+    true_tp = 3.0
+    true_peak = 1.6
+    true_hl = 4.0
+    true_k = math.log(2.0) / true_hl
+    days = [float(i) for i in range(9)]
+    scores = [
+        true_peak if d <= true_tp else true_peak * math.exp(-true_k * (d - true_tp)) for d in days
+    ]
+
+    analysis = fit_recovery_analysis(_make_ts(days), scores, model="auto", clearance_threshold=0.2)
+    assert analysis is not None
+    assert analysis.phase == "recovering"
+    assert analysis.recovery is not None
+    rec = analysis.recovery
+    assert rec.variant == "flat_hinge"
+    assert math.isclose(rec.turnaround_day, true_tp, abs_tol=1e-6)
+    assert math.isclose(rec.peak_score, true_peak, rel_tol=1e-3)
+    assert rec.half_life_days is not None
+    assert math.isclose(rec.half_life_days, true_hl, rel_tol=1e-2)
+
+    forecast = rec.forecast_clearance(threshold=0.2)
+    expected_clear = true_tp + math.log(true_peak / 0.2) / true_k
+    assert forecast.projected_days is not None
+    assert math.isclose(forecast.projected_days, expected_clear, rel_tol=1e-2)
+    summary = format_recovery_summary(analysis)
+    assert "Recovering since" in summary
+    assert "t1/2=" in summary
+    assert "Projected <=0.2:" in summary
+
+
+def test_ramp_then_exponential_recovery_selects_ramp_hinge() -> None:
+    """Early worsening followed by sustained exponential healing isolates post-peak decay."""
+    true_tp = 3.0
+    true_peak = 2.0
+    true_pre_slope = 0.35
+    true_hl = 3.5
+    true_k = math.log(2.0) / true_hl
+    days = [float(i) for i in range(9)]
+    scores = [
+        true_peak + true_pre_slope * (d - true_tp)
+        if d <= true_tp
+        else true_peak * math.exp(-true_k * (d - true_tp))
+        for d in days
+    ]
+
+    phase, rec, _ = fit_segmented_recovery(_make_ts(days), scores, family="exp-decay")
+    assert phase == "recovering"
+    assert rec is not None
+    assert rec.variant == "ramp_hinge"
+    assert math.isclose(rec.turnaround_day, true_tp, abs_tol=1e-6)
+    assert math.isclose(rec.pre_slope, true_pre_slope, rel_tol=1e-2)
+    assert rec.half_life_days is not None
+    assert math.isclose(rec.half_life_days, true_hl, rel_tol=1e-2)
+
+
+def test_monotonic_day0_exponential_recovery_is_detected() -> None:
+    """If tracking begins after the peak, monotonic exponential decay activates cleanly."""
+    true_y0 = 2.4
+    true_hl = 3.0
+    true_k = math.log(2.0) / true_hl
+    days = [float(i) for i in range(6)]
+    scores = [true_y0 * math.exp(-true_k * d) for d in days]
+
+    phase, rec, _ = fit_segmented_recovery(_make_ts(days), scores, family="exp-decay")
+    assert phase == "recovering"
+    assert rec is not None
+    assert rec.variant == "monotonic"
+    assert rec.turnaround_day == 0.0
+    assert rec.half_life_days is not None
+    assert math.isclose(rec.half_life_days, true_hl, rel_tol=1e-2)
+
+
+def test_hinge_linear_recovery_projects_exact_zero_crossing() -> None:
+    """Hinge-linear family recovers post-peak linear decline and exact 0.0 crossing."""
+    days = [float(i) for i in range(9)]
+    scores = [1.5, 1.5, 1.5, 1.5, 1.25, 1.0, 0.75, 0.5, 0.25]
+
+    analysis = fit_recovery_analysis(_make_ts(days), scores, model="hinge-linear")
+    assert analysis is not None
+    assert analysis.phase == "recovering"
+    assert analysis.recovery is not None
+    rec = analysis.recovery
+    assert rec.family == "hinge-linear"
+    assert math.isclose(rec.turnaround_day, 3.0, abs_tol=1e-6)
+    assert math.isclose(rec.decay_rate, 0.25, rel_tol=1e-3)
+
+    forecast = rec.forecast_clearance()
+    assert forecast.threshold == 0.0
+    assert forecast.projected_days is not None
+    assert math.isclose(forecast.projected_days, 9.0, abs_tol=1e-3)
+
+
+def test_gp_and_recovery_determinism() -> None:
+    """Repeated fits on identical data produce bit-identical predictions and bootstrap CIs."""
+    days = [float(i) for i in range(10)]
+    scores = [1.4, 1.55, 1.48, 1.62, 1.30, 1.05, 0.88, 0.72, 0.58, 0.49]
+    ts = _make_ts(days)
+
+    a1 = fit_recovery_analysis(ts, scores, model="auto")
+    a2 = fit_recovery_analysis(ts, scores, model="auto")
+    assert a1 is not None and a2 is not None
+    assert a1.gp is not None and a2.gp is not None
+    assert a1.gp.predict(12.0) == a2.gp.predict(12.0)
+    assert a1.recovery is not None and a2.recovery is not None
+    assert a1.recovery.forecast_clearance() == a2.recovery.forecast_clearance()
+
+
+@given(
+    shift_days=st.floats(min_value=-365.0, max_value=365.0, allow_nan=False, allow_infinity=False),
+    scores=st.lists(
+        st.floats(min_value=0.1, max_value=3.8, allow_nan=False, allow_infinity=False),
+        min_size=4,
+        max_size=10,
+    ),
+)
+@settings(max_examples=25, deadline=None)
+def test_gp_time_shift_invariance_and_band_nesting(
+    shift_days: float,
+    scores: list[float],
+) -> None:
+    """Shifting timestamps preserves GP fit; 68% CI always nests inside 95% CI."""
+    days = [float(i) for i in range(len(scores))]
+    ts1 = _make_ts(days)
+    ts2 = _make_ts([d + shift_days for d in days])
+
+    gp1 = fit_gp_trend(ts1, scores)
+    gp2 = fit_gp_trend(ts2, scores)
+    assert gp1 is not None and gp2 is not None
+    assert math.isclose(gp1.length_scale, gp2.length_scale, rel_tol=1e-9)
+    assert math.isclose(gp1.local_slope_at_end.rate_per_day, gp2.local_slope_at_end.rate_per_day)
+
+    grid = [float(i) * 0.5 for i in range(len(scores) * 2 + 10)]
+    b68 = gp1.evaluate_band(grid, confidence=0.68)
+    b95 = gp1.evaluate_band(grid, confidence=0.95)
+    for lo95, lo68, mu, hi68, hi95 in zip(
+        b95.lower, b68.lower, b68.mean, b68.upper, b95.upper, strict=True
+    ):
+        assert lo95 <= lo68 + 1e-12
+        assert lo68 <= mu + 1e-12
+        assert mu <= hi68 + 1e-12
+        assert hi68 <= hi95 + 1e-12
+
+    # Far outside observed span, stationary GP reverts toward empirical mean
+    far_mean = gp1.predict(days[-1] + 20.0 * gp1.length_scale)
+    assert math.isclose(far_mean, gp1.mean_y, abs_tol=1e-4)
+
+
+@given(
+    peak=st.floats(min_value=0.8, max_value=3.5, allow_nan=False, allow_infinity=False),
+    half_life=st.floats(min_value=1.5, max_value=12.0, allow_nan=False, allow_infinity=False),
+    shift_days=st.floats(min_value=-100.0, max_value=100.0, allow_nan=False, allow_infinity=False),
+)
+@settings(max_examples=20, deadline=None)
+def test_exponential_recovery_positivity_monotonicity_and_shift_invariance(
+    peak: float,
+    half_life: float,
+    shift_days: float,
+) -> None:
+    """Exponential recovery is strictly positive, non-increasing post-peak, and shift-invariant."""
+    k = math.log(2.0) / half_life
+    days = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
+    tp = 2.0
+    scores = [peak if d <= tp else peak * math.exp(-k * (d - tp)) for d in days]
+
+    phase1, fit1, _ = fit_segmented_recovery(_make_ts(days), scores, family="exp-decay")
+    phase2, fit2, _ = fit_segmented_recovery(
+        _make_ts([d + shift_days for d in days]), scores, family="exp-decay"
+    )
+    assert phase1 == "recovering" and phase2 == "recovering"
+    assert fit1 is not None and fit2 is not None
+    assert fit1.half_life_days is not None and fit2.half_life_days is not None
+    assert math.isclose(fit1.half_life_days, fit2.half_life_days, rel_tol=1e-6)
+
+    post_days = [fit1.turnaround_day + step for step in (0.0, 1.0, 3.0, 10.0, 50.0)]
+    preds = [fit1.predict(d) for d in post_days]
+    assert all(p > 0.0 for p in preds)
+    assert all(preds[i + 1] <= preds[i] + 1e-12 for i in range(len(preds) - 1))
+
+
+@pytest.mark.parametrize("model", ["linear", "auto", "gp", "exp-decay", "hinge-linear"])
+def test_plot_timeline_renders_all_models_both_regimes(
+    tmp_path: Path,
+    model: TrendModel,
+) -> None:
+    """All five trend models render valid non-empty PNGs in pre-recovery and recovering regimes."""
+    # Pre-recovery 5-day series
+    pre_path = tmp_path / f"pre_{model}.png"
+    plot_timeline(
+        _make_ts([0.0, 1.0, 2.0, 3.0, 4.0]),
+        [1.06, 1.31, 1.13, 1.72, 1.33],
+        pre_path,
+        trend_model=model,
+        obs_counts=[1, 3, 2, 2, 2],
+        obs_std_devs=[None, 0.08, 0.44, 0.11, 0.11],
+    )
+    assert pre_path.is_file() and pre_path.stat().st_size > 5_000
+
+    # Recovering 9-day series
+    rec_path = tmp_path / f"rec_{model}.png"
+    plot_timeline(
+        _make_ts([float(i) for i in range(9)]),
+        [1.3, 1.5, 1.6, 1.7, 1.35, 1.05, 0.80, 0.62, 0.48],
+        rec_path,
+        trend_model=model,
+    )
+    assert rec_path.is_file() and rec_path.stat().st_size > 5_000
+
+
+def test_cli_parser_defaults_and_validation() -> None:
+    parser = build_parser()
+    defaults = parser.parse_args([])
+    assert defaults.trend_model == "linear"
+    assert defaults.clearance_threshold == 0.2
+
+    auto_args = parser.parse_args(["--trend-model", "auto", "--clearance-threshold", "0.15"])
+    assert auto_args.trend_model == "auto"
+    assert math.isclose(auto_args.clearance_threshold, 0.15)
+
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--clearance-threshold", "0"])
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--clearance-threshold", "4.0"])
+
+
+def test_write_timeline_plot_with_auto_model(tmp_path: Path) -> None:
+    records = [
+        TimeSeriesRecord(
+            timestamp=_BASE_DT + timedelta(days=day, minutes=idx * 5),
+            timestamp_source="filename",
+            filename=f"shot_{day}_{idx}.jpg",
+            status="ok",
+            error="",
+            score=score,
+            score_raw=score,
+            pupil_rel_pos=None,
+            conjunctiva_score=score,
+            lateral_sclera_px=5.0,
+            lateral_sclera_ratio=0.1,
+            lateral_sclera_area_ratio=None,
+            eye_width_px=130.0,
+            iris_radius_px=28.0,
+            head_yaw_deg=35.0,
+            head_pitch_deg=0.0,
+            head_roll_deg=0.0,
+            full_face=True,
+            pupil_refined=True,
+            iris_refined=True,
+            lateral_canthus_refined=False,
+            medial_canthus_refined=False,
+            mode="sideways",
+            conjunctiva_gap_mm=1.0,
+        )
+        for day, day_scores in enumerate(
+            [(1.06,), (1.24, 1.39), (0.82, 1.44), (1.64, 1.80), (1.41, 1.25)]
+        )
+        for idx, score in enumerate(day_scores)
+    ]
+    out_png = tmp_path / "timeline_auto.png"
+    assert write_timeline_plot(records, out_png, mode="sideways", trend_model="auto")
+    assert out_png.is_file() and out_png.stat().st_size > 5_000

@@ -62,6 +62,16 @@ This writes:
 - **`--mode axial` (default):** Frontal full-face mode that projects the pupil center onto the lateral-to-medial canthus axis $\overrightarrow{LM}$ (`0.0` = `OTHER_EYE`, `4.0` = `STRAIGHT`). Use `--max-yaw` to exclude shots where your head turned off-axis.
 - **`--mode sideways`:** Oblique "look-at-camera" mode (analogous to the clinical Kestenbaum limbus test) for photos where you turn your head ~35–45° away while keeping the tested eye aimed toward the camera lens. It fits an oblique-tolerant iris circle (up to `0.30 * W`), white-balances the eye ROI against the always-visible medial sclera, and measures visible lateral conjunctiva along 9 equator rays using Two-Valley topology (limbus trough → cool sclera hill → lateral canthus trough). Dividing by the face-on iris diameter `2r` cancels distance and oblique eye-width foreshortening, giving an estimated millimeter readout (`11.7 * gap / (2r)`) and a `0.0`–`4.0` score anchored at `0 mm` (`0.0`) and your `STRAIGHT.*` reference (`4.0`).
 
+### Trend & Recovery Models
+
+Pass `--trend-model` to choose how the timeline curve and recovery projection are fitted:
+
+- **`--trend-model linear` (default):** Global OLS linear trend with nested 68%/95% Student-$t$ confidence cones and exact Fieller projected `0.0` crossing interval.
+- **`--trend-model auto`:** Hybrid **Matérn-3/2 Gaussian Process smoother + AICc-gated exponential recovery**. The GP always renders a smooth, honest curve and nested 68%/95% uncertainty bands (incorporating pooled within-day shot variance when multiple photos exist per day) without assuming a turnaround. An exponential recovery tail ($y_p e^{-k(t - t_p)_+}$) with half-life $t_{1/2}$ and projected clearance date (`--clearance-threshold`, default `0.2`, bootstrap 95% CI) activates only once a sustained multi-day downslope clears small-sample AICc ($\Delta\text{AICc} \ge 2.0$) and post-peak support ($\ge 3$ post-peak days) gates.
+- **`--trend-model gp`:** Pure Matérn-3/2 GP smoother and local daily rate without parametric recovery extrapolation.
+- **`--trend-model exp-decay`:** AICc-gated segmented exponential decay with bootstrap confidence bands and projected clearance (`--clearance-threshold`, default `0.2`).
+- **`--trend-model hinge-linear`:** AICc-gated segmented linear recovery with bootstrap confidence bands and exact `0.0` crossing projection.
+
 ### Calibration
 
 Because the medial lacrimal caruncle adds width on the nose side of the eye, a straight-ahead pupil typically sits near ~`40%` (not `50%`) of the lateral-to-medial canthus span, and a fully abducted pupil sits near ~`11%`. You can calibrate both endpoints to your own anatomy by placing two reference photos in `reference/` (gitignored; see `tests/fixtures/` for examples):
@@ -89,6 +99,9 @@ uv run eye-duction images --max-yaw 5 --plot output/timeline.png
 
 # Sideways-gaze mode for head-turned look-at-camera photos (calibrates 4.0 from STRAIGHT.*)
 uv run eye-duction images --mode sideways --plot output/timeline.png
+
+# Hybrid GP smoother + AICc-gated exponential recovery curve
+uv run eye-duction images --mode sideways --trend-model auto --plot output/timeline.png
 
 # If your camera saves horizontally mirrored selfies
 uv run eye-duction images --mirrored
