@@ -1,0 +1,34 @@
+version: 2
+
+updates:
+  # Keeps the commit-SHA pins in .github/workflows/ current (Dependabot updates the SHA
+  # and its version comment together).
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 3
+    groups:
+      github-actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: chore
+
+  # Python dependencies in pyproject.toml / uv.lock.
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: weekly
+    # Match the project's dependency cooldown (tool.uv exclude-newer = "P3D").
+    cooldown:
+      default-days: 3
+    groups:
+      dev-tools:
+        patterns: ["hypothesis", "mypy", "pytest", "ruff"]
+      runtime:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: chore

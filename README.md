@@ -55,7 +55,7 @@ This writes:
 
 - `output/measurements.csv` — chronological time series (`timestamp`, `score`, `score_raw`, `pupil_rel_pos`, `conjunctiva_score`, `lateral_sclera_px`, `eye_width_px`, `iris_radius_px`, `head_yaw_deg`, `head_pitch_deg`, `head_roll_deg`, `full_face`, `mode`, `conjunctiva_gap_mm`, refinement flags)
 - `output/overlays/<name>_overlay.png` — zoomed eye crops with a calibrated **`0`–`4` ruler** along the eye axis (in `axial` mode) or the measured orange equator-ray conjunctiva wedge and estimated mm readout (in `sideways` mode), plus detected head pose for quick visual verification
-- `output/timeline.png` — optional calendar-axis time-series chart when `--plot` is provided. Multiple photos from the same local calendar day are automatically aggregated (`--daily-stat {mean,median}`, default `mean`; `--no-daily` to disable) so multi-shot sittings get equal day weight and honest degrees of freedom in the OLS linear trend line, nested 68%/95% confidence cones (`--forecast-days`, default `5`), $R^2$, and projected `0.0` date with confidence interval (individual shots and min–max whiskers are shown alongside the daily points; optional `--trend-window DAYS` or `--no-trend`). `measurements.csv` always retains every photo as its own row.
+- `output/timeline.png` — optional calendar-axis time-series chart when `--plot` is provided. Multiple photos from the same calendar day (using each photo's own timezone offset — EXIF/XMP capture offset when embedded, or local machine timezone for Photo Booth names and mtimes — and keeping late-night sittings within 2 hours across midnight together) are automatically aggregated (`--daily-stat {mean,median}`, default `mean`; `--no-daily` to disable) so multi-shot sittings get equal day weight and honest degrees of freedom in the OLS linear trend line, nested 68%/95% confidence cones (`--forecast-days`, default `5`), $R^2$, and projected `0.0` date with confidence interval (individual shots and min–max whiskers are shown alongside the daily points; optional `--trend-window DAYS`, applied to raw capture timestamps before grouping, or `--no-trend`). `measurements.csv` always retains every photo as its own row.
 
 ### Measurement Modes
 
@@ -127,6 +127,8 @@ uv run --extra dev ruff check src tests
 # Strict type checking
 uv run --extra dev mypy src tests
 ```
+
+CI (`.github/workflows/ci.yml`) runs the same `ruff format --check`, `ruff check`, and `mypy` steps, plus `pytest` on Python 3.12 and 3.13, on every pull request and push to `main`, installing exactly what `uv.lock` specifies. It downloads the MediaPipe face landmarker model from a versioned URL and checks its SHA-256 before the tests run. Locally, the model is downloaded to `~/.cache/eye-duction/` on first use.
 
 ## Note on Privacy
 

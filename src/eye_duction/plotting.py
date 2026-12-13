@@ -695,6 +695,13 @@ def plot_timeline(
 
     if not include_trend:
         subtitle = f"{len(ordered_scores)} measurement(s)"
+    elif (
+        not has_plotted_curve
+        and raw_points is not None
+        and len(raw_points) >= 2
+        and len(ordered_scores) < 2
+    ):
+        subtitle = "Need >=2 distinct days for daily trend (use --no-daily)"
     elif use_recovery:
         subtitle = format_recovery_summary(analysis, confidence=confidence)
     else:

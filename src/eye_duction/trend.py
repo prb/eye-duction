@@ -387,36 +387,65 @@ def fit_linear_trend(
     )
 
 
+DEFAULT_MIDNIGHT_MERGE_HOURS = 2.0
+
+
 def aggregate_by_day(
     timestamps: Sequence[datetime],
     scores: Sequence[float],
     *,
     stat: DailyStat = "mean",
+    midnight_merge_hours: float = DEFAULT_MIDNIGHT_MERGE_HOURS,
 ) -> list[DailyAggregate]:
     """Group `(timestamps, scores)` by local calendar date (`ts.date()`), sorted chronologically.
 
     Avoids pseudoreplication and unequal day weighting when multiple shots are taken in one
-    sitting. Single-shot days preserve their exact timestamp and score; multi-shot days use
-    their mean epoch timestamp (preserving the day's timezone offset) and the requested
+    sitting. Each photo uses its own timestamp timezone (`ts.tzinfo`) for its calendar date
+    (EXIF/XMP capture offset when embedded, or local machine timezone for Photo Booth names
+    and file mtimes).
+
+    To avoid splitting a single late-night sitting that runs past midnight (e.g. 23:50 to
+    00:07) into two adjacent high-weight days, consecutive shots separated by at most
+    `midnight_merge_hours` (default `2.0`; pass `0.0` for strict calendar-date boundaries)
+    are kept in the preceding sitting under its starting calendar date.
+
+    Single-shot days preserve their exact timestamp and score; multi-shot days use their
+    mean epoch timestamp (preserving the sitting's timezone offset) and the requested
     summary statistic (`mean` or `median`), along with min/max and sample SD.
     """
     if len(timestamps) != len(scores):
         raise ValueError("timestamps and scores must have equal length")
     if stat not in ("mean", "median"):
         raise ValueError(f"stat must be 'mean' or 'median', got {stat!r}")
+    if not math.isfinite(midnight_merge_hours) or midnight_merge_hours < 0.0:
+        raise ValueError("midnight_merge_hours must be finite and non-negative")
     if not timestamps:
         return []
 
-    grouped: dict[date, list[tuple[datetime, float]]] = {}
+    ordered: list[tuple[datetime, float]] = []
     for ts, sc in zip(timestamps, scores, strict=True):
         val = float(sc)
         if not math.isfinite(val):
             raise ValueError("scores must be finite")
-        grouped.setdefault(ts.date(), []).append((ts, val))
+        ordered.append((ts, val))
+    ordered.sort(key=lambda p: p[0].timestamp())
+
+    merge_gap_sec = midnight_merge_hours * 3600.0
+    groups: list[tuple[date, list[tuple[datetime, float]]]] = []
+    for ts, val in ordered:
+        if not groups:
+            groups.append((ts.date(), [(ts, val)]))
+            continue
+        prev_day, prev_items = groups[-1]
+        prev_ts = prev_items[-1][0]
+        gap_sec = ts.timestamp() - prev_ts.timestamp()
+        if ts.date() == prev_day or (merge_gap_sec > 0.0 and gap_sec <= merge_gap_sec + 1e-6):
+            prev_items.append((ts, val))
+        else:
+            groups.append((ts.date(), [(ts, val)]))
 
     aggregates: list[DailyAggregate] = []
-    for day in sorted(grouped):
-        day_pairs = sorted(grouped[day], key=lambda p: p[0].timestamp())
+    for day, day_pairs in groups:
         vals = [v for _, v in day_pairs]
         count = len(vals)
         if count == 1:
