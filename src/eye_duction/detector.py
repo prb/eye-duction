@@ -221,15 +221,19 @@ def _refine_pupil(
             near_iris = dist <= mp_eye_width * 0.15
 
             # Only relax horizontal/circularity limits when the candidate sits near the
-            # MediaPipe iris center AND an inpainted specular catchlight clips its upper
-            # region; this prevents dark eyelid/lash shadows near the iris from passing.
+            # MediaPipe iris center AND an inpainted specular catchlight lies immediately
+            # above its upper edge (outside the blob's own mask); this prevents dark
+            # eyelid/lash shadows containing a corneal reflection from passing.
             catchlight_clipped = False
             if near_iris and spec_patch is not None:
-                uy0 = max(0, top - 3)
-                uy1 = min(ph, top + max(3, int(bh * 0.65) + 1))
+                uy0 = max(0, top - 4)
+                uy1 = min(ph, top + 1)
                 ux0 = max(0, left - 2)
                 ux1 = min(pw, left + int(bw) + 2)
-                catchlight_clipped = bool(np.any(spec_patch[uy0:uy1, ux0:ux1]))
+                if uy1 > uy0 and ux1 > ux0:
+                    above_spec = spec_patch[uy0:uy1, ux0:ux1]
+                    outside_blob = labels[uy0:uy1, ux0:ux1] != lbl
+                    catchlight_clipped = bool(np.any(above_spec & outside_blob))
 
             # Reject flat horizontal lid-shadow streaks; allow vertically elongated ellipses
             # caused by horizontal foreshortening at extreme lateral gaze.

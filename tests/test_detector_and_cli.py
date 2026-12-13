@@ -404,6 +404,16 @@ def test_refine_pupil_handles_catchlight_clipped_pupil_and_rejects_lid_streak() 
     )
     assert _refine_pupil(img_near_shadow, mp_lat, mp_med, mp_iris, mp_w) is None
 
+    # 2b. Same 1.7:1 shadow with a 4x3 catchlight INSIDE the shadow (3 px below top or mid-height)
+    # must still be rejected (only catchlights above the blob's upper edge count as clipping).
+    for y_inside in (59, 61):
+        spec_inside = np.zeros((120, 160), dtype=np.uint8)
+        cv2.rectangle(spec_inside, (78, y_inside), (81, y_inside + 2), (255,), -1)
+        assert (
+            _refine_pupil(img_near_shadow, mp_lat, mp_med, mp_iris, mp_w, spec_mask=spec_inside)
+            is None
+        )
+
     # 3. Notched blob near iris center WITH catchlight but low contrast (12..18) -> rejected
     img_low_contrast = np.full((120, 160), 115, dtype=np.uint8)
     cv2.ellipse(img_low_contrast, (80, 62), (8, 5), 0.0, 0.0, 360.0, (100,), -1)

@@ -95,6 +95,8 @@ def plot_timeline(
     trend_window_days: float | None = None,
     confidence: float = 0.95,
     precomputed_trend: LinearTrend | None = None,
+    allow_refit: bool = True,
+    no_trend_subtitle: str | None = None,
     title: str = "Right Eye Duction Score Time Series",
     raw_points: Sequence[tuple[datetime, float]] | None = None,
     spread_bars: Sequence[tuple[float, float]] | None = None,
@@ -139,15 +141,14 @@ def plot_timeline(
 
     trend: LinearTrend | None = None
     if include_trend:
-        trend = (
-            precomputed_trend
-            if precomputed_trend is not None
-            else fit_linear_trend(
+        if precomputed_trend is not None:
+            trend = precomputed_trend
+        elif allow_refit:
+            trend = fit_linear_trend(
                 ordered_ts,
                 ordered_scores,
                 trend_window_days=trend_window_days,
             )
-        )
 
     fig, ax = plt.subplots(figsize=(9, 5.2), dpi=150)
 
@@ -339,6 +340,8 @@ def plot_timeline(
 
     if not include_trend:
         subtitle = f"{len(ordered_scores)} measurement(s)"
+    elif trend is None and no_trend_subtitle is not None:
+        subtitle = no_trend_subtitle
     elif (
         trend is None
         and raw_points is not None

@@ -428,6 +428,8 @@ def write_timeline_plot(
     raw_points: list[tuple[datetime, float]] | None = None
     spread_bars: list[tuple[float, float]] | None = None
     point_label = "Measurements"
+    resolved_trend = precomputed_trend
+    no_trend_subtitle: str | None = None
 
     if daily:
         aggs = aggregate_by_day(raw_times, raw_scores, stat=daily_stat)
@@ -437,13 +439,18 @@ def write_timeline_plot(
             raw_points = list(zip(raw_times, raw_scores, strict=True))
             spread_bars = [(a.min_value, a.max_value) for a in aggs]
             point_label = f"Daily {daily_stat}"
-        if include_trend and precomputed_trend is None and trend_window_days is not None:
-            precomputed_trend, _ = _compute_records_trend(
+        if include_trend and resolved_trend is None:
+            resolved_trend, _ = _compute_records_trend(
                 records,
                 trend_window_days=trend_window_days,
                 daily=True,
                 daily_stat=daily_stat,
             )
+        if include_trend and resolved_trend is None:
+            if len(aggs) < 2 and len(valid) >= 2:
+                no_trend_subtitle = "Need >=2 distinct days for daily trend (use --no-daily)"
+            elif trend_window_days is not None and len(aggs) >= 2:
+                no_trend_subtitle = "Fewer than 2 distinct days within --trend-window"
     else:
         plot_times = raw_times
         plot_scores = raw_scores
@@ -455,7 +462,9 @@ def write_timeline_plot(
         include_trend=include_trend,
         forecast_days=forecast_days,
         trend_window_days=None if daily else trend_window_days,
-        precomputed_trend=precomputed_trend,
+        precomputed_trend=resolved_trend,
+        allow_refit=not daily,
+        no_trend_subtitle=no_trend_subtitle,
         title=title,
         raw_points=raw_points,
         spread_bars=spread_bars,
