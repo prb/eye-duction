@@ -188,6 +188,8 @@ def plot_timeline(
     confidence: float = 0.95,
     precomputed_trend: LinearTrend | None = None,
     precomputed_analysis: RecoveryAnalysis | None = None,
+    allow_refit: bool = True,
+    no_trend_subtitle: str | None = None,
     trend_model: TrendModel = "linear",
     clearance_threshold: float = DEFAULT_CLEARANCE_THRESHOLD,
     obs_counts: Sequence[int] | None = None,
@@ -245,10 +247,10 @@ def plot_timeline(
     analysis: RecoveryAnalysis | None = None
     if include_trend:
         if use_recovery:
-            analysis = (
-                precomputed_analysis
-                if precomputed_analysis is not None
-                else fit_recovery_analysis(
+            if precomputed_analysis is not None:
+                analysis = precomputed_analysis
+            elif allow_refit:
+                analysis = fit_recovery_analysis(
                     ordered_ts,
                     ordered_scores,
                     model=trend_model,
@@ -257,19 +259,17 @@ def plot_timeline(
                     obs_std_devs=ordered_sds,
                     trend_window_days=trend_window_days,
                 )
-            )
             if analysis is not None:
                 trend = analysis.linear
         else:
-            trend = (
-                precomputed_trend
-                if precomputed_trend is not None
-                else fit_linear_trend(
+            if precomputed_trend is not None:
+                trend = precomputed_trend
+            elif allow_refit:
+                trend = fit_linear_trend(
                     ordered_ts,
                     ordered_scores,
                     trend_window_days=trend_window_days,
                 )
-            )
 
     fig, ax = plt.subplots(figsize=(9, 5.2), dpi=150)
 
@@ -695,6 +695,8 @@ def plot_timeline(
 
     if not include_trend:
         subtitle = f"{len(ordered_scores)} measurement(s)"
+    elif not has_plotted_curve and no_trend_subtitle is not None:
+        subtitle = no_trend_subtitle
     elif (
         not has_plotted_curve
         and raw_points is not None

@@ -479,6 +479,107 @@ def test_trend_window_filters_raw_timestamps_before_daily_aggregation(tmp_path: 
     assert out_single.is_file() and out_single.stat().st_size > 5000
 
 
+def test_trend_window_with_fewer_than_two_days_draws_no_trend(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When --trend-window leaves <2 days in daily mode, the chart must not refit all history."""
+    import eye_duction.cli as cli_mod
+
+    recs = [
+        TimeSeriesRecord(
+            timestamp=datetime(2026, 12, 1 + i, 12, 0, tzinfo=UTC),
+            timestamp_source="filename",
+            filename=f"day_{i}.jpg",
+            status="ok",
+            error="",
+            score=2.0 - 0.15 * i,
+            score_raw=2.0 - 0.15 * i,
+            pupil_rel_pos=None,
+            conjunctiva_score=2.0 - 0.15 * i,
+            lateral_sclera_px=5.0,
+            lateral_sclera_ratio=0.1,
+            lateral_sclera_area_ratio=None,
+            eye_width_px=120.0,
+            iris_radius_px=28.0,
+            head_yaw_deg=35.0,
+            head_pitch_deg=0.0,
+            head_roll_deg=0.0,
+            full_face=False,
+            pupil_refined=True,
+            iris_refined=True,
+            lateral_canthus_refined=False,
+            medial_canthus_refined=False,
+            mode="sideways",
+            conjunctiva_gap_mm=1.0,
+        )
+        for i in range(8)
+    ]
+
+    captured: list[tuple[object, object, object]] = []
+    real_plot_timeline = plot_timeline
+
+    def _spy_plot_timeline(
+        timestamps: list[datetime],
+        scores: list[float],
+        plot_path: Path,
+        *,
+        include_trend: bool = True,
+        forecast_days: float = 5.0,
+        trend_window_days: float | None = None,
+        confidence: float = 0.95,
+        precomputed_trend: object = None,
+        precomputed_analysis: object = None,
+        allow_refit: bool = True,
+        no_trend_subtitle: str | None = None,
+        trend_model: str = "linear",
+        clearance_threshold: float = 0.2,
+        obs_counts: list[int] | None = None,
+        obs_std_devs: list[float | None] | None = None,
+        title: str = "Right Eye Duction Score Time Series",
+        raw_points: list[tuple[datetime, float]] | None = None,
+        spread_bars: list[tuple[float, float]] | None = None,
+        point_label: str = "Measurements",
+    ) -> object:
+        assert precomputed_trend is None
+        assert precomputed_analysis is None
+        assert trend_model == "linear"
+        res = real_plot_timeline(
+            timestamps,
+            scores,
+            plot_path,
+            include_trend=include_trend,
+            forecast_days=forecast_days,
+            trend_window_days=trend_window_days,
+            confidence=confidence,
+            precomputed_trend=None,
+            precomputed_analysis=None,
+            allow_refit=allow_refit,
+            no_trend_subtitle=no_trend_subtitle,
+            trend_model="linear",
+            clearance_threshold=clearance_threshold,
+            obs_counts=obs_counts,
+            obs_std_devs=obs_std_devs,
+            title=title,
+            raw_points=raw_points,
+            spread_bars=spread_bars,
+            point_label=point_label,
+        )
+        captured.append((res, allow_refit, no_trend_subtitle))
+        return res
+
+    monkeypatch.setattr(cli_mod, "plot_timeline", _spy_plot_timeline)
+
+    out_png = tmp_path / "narrow_window.png"
+    assert write_timeline_plot(recs, out_png, daily=True, trend_window_days=0.5)
+    assert out_png.is_file() and out_png.stat().st_size > 5000
+    assert len(captured) == 1
+    returned_trend, allow_refit, subtitle = captured[0]
+    assert returned_trend is None
+    assert allow_refit is False
+    assert isinstance(subtitle, str) and "--trend-window" in subtitle
+
+
 def test_aggregate_by_day_validation() -> None:
     """aggregate_by_day rejects mismatched lengths, non-finite scores, and negative merge hours."""
     assert aggregate_by_day([], []) == []
