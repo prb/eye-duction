@@ -309,6 +309,13 @@ def test_cli_sideways_mode_end_to_end(tmp_path: Path) -> None:
     assert by_name["IMG_5100.png"]["status"] == "ok"
     assert 0.2 <= float(by_name["IMG_5100.png"]["conjunctiva_gap_mm"]) <= 1.5
 
+    # Ray counts are recorded for every measured sideways row (#25).
+    for row in by_name.values():
+        assert row["conjunctiva_rays_total"] == "9"
+        assert 0 <= int(row["conjunctiva_rays_found"]) <= 9
+    # Visible conjunctiva on a straight-ahead eye is found by most rays.
+    assert int(by_name["straight_copy.jpg"]["conjunctiva_rays_found"]) >= 5
+
 
 def test_sideways_excludes_reference_files_and_skips_under_turned(
     tmp_path: Path,
@@ -348,6 +355,8 @@ def test_sideways_excludes_reference_files_and_skips_under_turned(
     assert rows[0]["status"] == "skipped"
     assert "head not turned enough" in rows[0]["error"]
     assert rows[0]["score"] == ""
+    assert rows[0]["conjunctiva_rays_found"] == ""
+    assert rows[0]["conjunctiva_rays_total"] == ""
     assert float(rows[0]["head_yaw_deg"]) > 5.0
 
 

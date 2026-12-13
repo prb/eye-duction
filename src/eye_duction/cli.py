@@ -95,6 +95,11 @@ class TimeSeriesRecord:
     mode: MeasurementMode = "axial"
     eye: MeasuredEye = "right"
     conjunctiva_gap_mm: float | None = None
+    # Sideways mode: equator rays that found a band of visible lateral conjunctiva, out of the
+    # rays swept. Few or none is the expected reading for a fully abducted (buried) eye, so
+    # this documents how a reading was reached; it is not a quality gate.
+    conjunctiva_rays_found: int | None = None
+    conjunctiva_rays_total: int | None = None
 
 
 CSV_COLUMNS: tuple[str, ...] = (
@@ -122,8 +127,14 @@ CSV_COLUMNS: tuple[str, ...] = (
     "mode",
     "eye",
     "conjunctiva_gap_mm",
+    "conjunctiva_rays_found",
+    "conjunctiva_rays_total",
     "error",
 )
+
+
+def _fmt_int(value: int | None) -> str:
+    return "" if value is None else str(value)
 
 
 def _fmt_float(value: float | None, decimals: int = 4) -> str:
@@ -440,6 +451,8 @@ def process_directory(
                         mode=mode,
                         eye=eye,
                         conjunctiva_gap_mm=sw_m.est_mm if sw_m is not None else None,
+                        conjunctiva_rays_found=sw_m.valid_rays if sw_m is not None else None,
+                        conjunctiva_rays_total=sw_m.total_rays if sw_m is not None else None,
                     )
                 )
             except PoseSkippedError as exc:
@@ -539,6 +552,8 @@ def write_csv(records: Sequence[TimeSeriesRecord], output_path: Path) -> None:
                     rec.mode,
                     rec.eye,
                     _fmt_float(rec.conjunctiva_gap_mm, 2),
+                    _fmt_int(rec.conjunctiva_rays_found),
+                    _fmt_int(rec.conjunctiva_rays_total),
                     rec.error,
                 ]
             )
@@ -865,7 +880,7 @@ def _print_summary(
         )
         header = (
             f"{'Timestamp':<26} {'File':<16} {'Score':>6} {'Raw':>6} "
-            f"{'Gap(mm)':>8} {'Yaw':>7} {'Gap(px)':>8} {'Status':<12}"
+            f"{'Gap(mm)':>8} {'Yaw':>7} {'Gap(px)':>8} {'Rays':>5} {'Status':<12}"
         )
     else:
         if straight_ref is not None or other_ref is not None:
@@ -898,9 +913,14 @@ def _print_summary(
             status_s = f"ERR: {rec.error}"
         if mode == "sideways":
             mm_s = f"{rec.conjunctiva_gap_mm:.1f}mm" if rec.conjunctiva_gap_mm is not None else "-"
+            rays_s = (
+                f"{rec.conjunctiva_rays_found}/{rec.conjunctiva_rays_total}"
+                if rec.conjunctiva_rays_found is not None and rec.conjunctiva_rays_total is not None
+                else "-"
+            )
             print(
                 f"{ts_str:<26} {rec.filename:<16} {score_s:>6} {raw_s:>6} "
-                f"{mm_s:>8} {yaw_s:>7} {gap_s:>8} {status_s}"
+                f"{mm_s:>8} {yaw_s:>7} {gap_s:>8} {rays_s:>5} {status_s}"
             )
         else:
             pos_s = f"{rec.pupil_rel_pos * 100:.1f}%" if rec.pupil_rel_pos is not None else "-"
