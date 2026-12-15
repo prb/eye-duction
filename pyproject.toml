@@ -21,6 +21,7 @@ dev = [
 
 [project.scripts]
 eye-duction = "eye_duction.cli:main"
+eye-duction-quality = "eye_duction.quality:main"
 
 [build-system]
 requires = ["hatchling"]

@@ -43,6 +43,7 @@ from eye_duction.metadata import (
     CaptureTimestamp,
     extract_capture_timestamp,
     list_image_files,
+    parse_photo_booth_filename,
 )
 from eye_duction.plotting import (
     DEFAULT_FORECAST_DAYS,
@@ -63,6 +64,7 @@ from eye_duction.trend import (
     LinearTrend,
     aggregate_by_day,
     fit_linear_trend,
+    group_by_sitting,
 )
 
 
@@ -260,6 +262,24 @@ def _exclude_reference_files(
     return kept, excluded
 
 
+def _fallback_timestamp(path: Path) -> CaptureTimestamp:
+    """Best available timestamp for a file that can't be opened as an image.
+
+    Uses the Photo Booth name or the file's mtime, so a damaged old photo is not dated today
+    (which would make it look like the latest sitting).
+    """
+    booth = parse_photo_booth_filename(path.stem)
+    if booth is not None:
+        return CaptureTimestamp(
+            timestamp=booth[0].astimezone(), source="filename", sequence=booth[1]
+        )
+    try:
+        mtime = datetime.fromtimestamp(path.stat().st_mtime).astimezone()
+    except OSError:
+        mtime = datetime.now().astimezone()
+    return CaptureTimestamp(timestamp=mtime, source="mtime", sequence=0)
+
+
 def process_directory(
     input_dir: Path,
     *,
@@ -277,8 +297,12 @@ def process_directory(
     max_pitch_deg: float | None = None,
     mirrored: bool = False,
     excluded_refs: list[Path] | None = None,
+    latest_sitting_only: bool = False,
 ) -> tuple[list[TimeSeriesRecord], Calibration]:
-    """Process all supported images in input_dir sorted chronologically."""
+    """Process supported images in input_dir sorted chronologically.
+
+    With `latest_sitting_only`, only photos from the most recent sitting are measured.
+    """
     if eye not in ("right", "left"):
         raise ValueError(f"eye must be 'right' or 'left', got {eye!r}")
     if max_yaw_deg is not None and (not math.isfinite(max_yaw_deg) or max_yaw_deg <= 0.0):
@@ -316,13 +340,11 @@ def process_directory(
             cap_ts = extract_capture_timestamp(path)
         except OSError:
             # Keep unreadable/missing files so the per-file processing loop records an error row
-            cap_ts = CaptureTimestamp(
-                timestamp=datetime.now().astimezone(),
-                source="mtime",
-                sequence=0,
-            )
+            cap_ts = _fallback_timestamp(path)
         stamped.append((path, cap_ts))
     stamped.sort(key=_sort_key)
+    if latest_sitting_only and stamped:
+        stamped = group_by_sitting(stamped, timestamp=lambda item: item[1].timestamp)[-1][1]
 
     if overlay_dir is not None:
         overlay_dir.mkdir(parents=True, exist_ok=True)
