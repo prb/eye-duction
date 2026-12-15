@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import statistics
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Literal
@@ -390,6 +390,38 @@ def fit_linear_trend(
 DEFAULT_MIDNIGHT_MERGE_HOURS = 2.0
 
 
+def group_by_sitting[T](
+    items: Sequence[T],
+    *,
+    timestamp: Callable[[T], datetime],
+    midnight_merge_hours: float = DEFAULT_MIDNIGHT_MERGE_HOURS,
+) -> list[tuple[date, list[T]]]:
+    """Group items by local calendar date, oldest first, keeping late-night sittings together.
+
+    Items within `midnight_merge_hours` of the previous one stay in its group even when
+    midnight falls between them (`0.0` for strict calendar dates). Items with equal timestamps
+    keep their input order.
+    """
+    if not math.isfinite(midnight_merge_hours) or midnight_merge_hours < 0.0:
+        raise ValueError("midnight_merge_hours must be finite and non-negative")
+    merge_gap_sec = midnight_merge_hours * 3600.0
+    groups: list[tuple[date, list[T]]] = []
+    prev_ts: datetime | None = None
+    for item in sorted(items, key=lambda it: timestamp(it).timestamp()):
+        ts = timestamp(item)
+        if prev_ts is not None and (
+            ts.date() == groups[-1][0]
+            or (
+                merge_gap_sec > 0.0 and ts.timestamp() - prev_ts.timestamp() <= merge_gap_sec + 1e-6
+            )
+        ):
+            groups[-1][1].append(item)
+        else:
+            groups.append((ts.date(), [item]))
+        prev_ts = ts
+    return groups
+
+
 def aggregate_by_day(
     timestamps: Sequence[datetime],
     scores: Sequence[float],
@@ -428,21 +460,10 @@ def aggregate_by_day(
         if not math.isfinite(val):
             raise ValueError("scores must be finite")
         ordered.append((ts, val))
-    ordered.sort(key=lambda p: p[0].timestamp())
 
-    merge_gap_sec = midnight_merge_hours * 3600.0
-    groups: list[tuple[date, list[tuple[datetime, float]]]] = []
-    for ts, val in ordered:
-        if not groups:
-            groups.append((ts.date(), [(ts, val)]))
-            continue
-        prev_day, prev_items = groups[-1]
-        prev_ts = prev_items[-1][0]
-        gap_sec = ts.timestamp() - prev_ts.timestamp()
-        if ts.date() == prev_day or (merge_gap_sec > 0.0 and gap_sec <= merge_gap_sec + 1e-6):
-            prev_items.append((ts, val))
-        else:
-            groups.append((ts.date(), [(ts, val)]))
+    groups = group_by_sitting(
+        ordered, timestamp=lambda p: p[0], midnight_merge_hours=midnight_merge_hours
+    )
 
     aggregates: list[DailyAggregate] = []
     for day, day_pairs in groups:

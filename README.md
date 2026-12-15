@@ -111,13 +111,30 @@ uv run eye-duction images --mirrored
 
 Run `uv run eye-duction --help` for all options.
 
+### Checking Photo Quality
+
+Right after taking sideways photos, check whether any need retaking:
+
+```bash
+uv run eye-duction-quality images --latest
+```
+
+The report covers both eyes in one pass (each photo is assigned to an eye by its head turn), lists sittings and photos newest first, and writes no files. Leave out `--latest` to review every sitting. Each photo is marked:
+
+- `OK` — usable.
+- `CHECK` — usable but doubtful: head turn above `40°` (the score rises with head turn, so steep shots are hard to compare between days), an eye only just wide enough, or a score more than `0.5` away from other shots of that eye in the same sitting at a similar head turn (within `5°`).
+- `RETAKE` — not measurable, with what to change.
+- `INFO` — facing the camera (head turn under `15°`), so not a sideways shot.
+
+It uses the same checks as `eye-duction --mode sideways` with default limits, so the two agree on which photos can be measured.
+
 ### Sideways Capture Setup & Photo Tips
 
 Sideways mode mirrors the bedside duction exam with the roles swapped: the visual target stays fixed while your head turns, so head yaw approximates the gaze angle your eye is asked to reach. For reproducible daily numbers:
 
 - **Fixed target:** Place a clear gaze target (e.g., your webcam lens or a phone propped against the monitor) at roughly eye level.
 - **Stable torso:** Keep your shoulders/chest square and still (e.g., against the desk edge) so only your head turns.
-- **Head turn direction:** Turn your head **away from the measured eye** (toward your **left** / positive yaw for `--eye right`, or toward your **right** / negative yaw for `--eye left`, ~`30–45°`) as far as comfortable past your abduction limit while keeping your eyes locked on the target. Take 2–4 shots per sitting.
+- **Head turn direction:** Turn your head **away from the measured eye** (toward your **left** / positive yaw for `--eye right`, or toward your **right** / negative yaw for `--eye left`, ideally `30–35°` and at most `40°`) while keeping your eyes locked on the target. Use a similar turn every day, because the score rises with head turn. Take 2–4 shots per sitting.
 - **Consistent framing & lighting:** Keep camera distance (~100+ px eye width) and room lighting consistent across days; macOS Photo Booth filenames supply capture timestamps automatically.
 - **Pose gating & skip reasons:** In sideways mode, photos are skipped (recorded as `status=skipped` in `measurements.csv` and shown as hollow markers on the pose panel) when:
   - `head turned the wrong way` — head turned toward the measured eye (`yaw <= -15°` for right eye, `yaw >= +15°` for left eye);
