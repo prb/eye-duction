@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 
 os.environ.setdefault("MPLCONFIGDIR", "/tmp/eye-duction-mpl")
@@ -41,6 +42,23 @@ class PosePoint:
 
 def _fmt_date(dt: datetime, *, include_year: bool = True) -> str:
     return dt.strftime("%b %d, %Y") if include_year else dt.strftime("%b %d")
+
+
+def _midnight_ticks(
+    origin: datetime, x_left: float, x_right: float, *, max_ticks: int = 8
+) -> list[float]:
+    """Evenly spaced tick positions at local midnights, in days from `origin`.
+
+    Whole-day steps keep date labels evenly spaced and true to the day they mark. Falls back to
+    the origin itself when no midnight is in view.
+    """
+    midnight = origin.replace(hour=0, minute=0, second=0, microsecond=0)
+    offset = (midnight - origin).total_seconds() / _SECONDS_PER_DAY
+    first, last = math.ceil(x_left - offset), math.floor(x_right - offset)
+    if last < first:
+        return [0.0]
+    step = math.ceil((last - first + 1) / max_ticks)
+    return [offset + k for k in range(first, last + 1, step)]
 
 
 def _fmt_slope(slope: float) -> str:
@@ -267,7 +285,7 @@ def plot_timeline(
     from matplotlib.cm import ScalarMappable
     from matplotlib.colors import Normalize
     from matplotlib.gridspec import GridSpec
-    from matplotlib.ticker import FuncFormatter, MaxNLocator
+    from matplotlib.ticker import FuncFormatter
 
     indices = sorted(range(len(timestamps)), key=lambda i: timestamps[i].timestamp())
     ordered_ts = [timestamps[i] for i in indices]
@@ -906,8 +924,11 @@ def plot_timeline(
     date_fmt = "%b %d\n%Y" if span_days > 120.0 else "%b %d"
 
     def _tick_label(val: float, _pos: int) -> str:
-        dt = plot_origin + timedelta(days=val)
+        # Nudge past float error, which could put a midnight tick on the previous day.
+        dt = plot_origin + timedelta(days=val, minutes=1)
         return dt.strftime(date_fmt)
+
+    date_ticks = _midnight_ticks(plot_origin, x_left, x_right)
 
     eye_label = "Left Eye" if eye == "left" else "Right Eye"
     ax.set_ylabel(f"{eye_label} Duction Score (0 = buried, 4 = straight)")
@@ -951,7 +972,7 @@ def plot_timeline(
 
     if ax_pose is not None and pose_points is not None:
         ax.tick_params(labelbottom=False)
-        ax_pose.xaxis.set_major_locator(MaxNLocator(nbins=7, integer=False))
+        ax_pose.set_xticks(date_ticks)
         ax_pose.xaxis.set_major_formatter(FuncFormatter(_tick_label))
         ax_pose.set_xlabel("Date")
         ax_pose.set_ylabel("Pose (deg)")
@@ -1115,7 +1136,7 @@ def plot_timeline(
             left=0.08, right=0.90 if cax is not None else 0.97, top=0.90, bottom=0.09
         )
     else:
-        ax.xaxis.set_major_locator(MaxNLocator(nbins=7, integer=False))
+        ax.set_xticks(date_ticks)
         ax.xaxis.set_major_formatter(FuncFormatter(_tick_label))
         ax.set_xlabel("Date")
         fig.tight_layout()

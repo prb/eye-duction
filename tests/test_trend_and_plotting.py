@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import statistics
 from datetime import UTC, datetime, timedelta
+from itertools import pairwise
 from pathlib import Path
 from typing import Literal
 
@@ -20,7 +21,12 @@ from eye_duction.cli import (
     build_parser,
     write_timeline_plot,
 )
-from eye_duction.plotting import PosePoint, format_trend_summary, plot_timeline
+from eye_duction.plotting import (
+    PosePoint,
+    _midnight_ticks,
+    format_trend_summary,
+    plot_timeline,
+)
 from eye_duction.recovery import TrendModel
 from eye_duction.trend import DailyStat, aggregate_by_day, fit_linear_trend, student_t_critical
 
@@ -944,3 +950,24 @@ def test_pose_panel_top_scatter_avoids_duplicates_and_keeps_unposed_shots(
     assert "Individual shots (yaw)" not in recorded_top
     assert recorded_top["Measurements (yaw)"] == 2
     assert recorded_top["Measurements (no pose)"] == 1
+
+
+@given(
+    hour=st.floats(min_value=0.0, max_value=23.9),
+    left=st.floats(min_value=-5.0, max_value=0.0),
+    span=st.floats(min_value=0.1, max_value=2000.0),
+)
+def test_date_ticks_are_evenly_spaced_local_midnights(
+    hour: float, left: float, span: float
+) -> None:
+    """Ticks used to fall at fractional days, so labels skipped dates unevenly."""
+    origin = datetime(2026, 12, 8, tzinfo=UTC) + timedelta(hours=hour)
+    ticks = _midnight_ticks(origin, left, left + span)
+    assert 1 <= len(ticks) <= 8
+    if ticks == [0.0]:
+        return
+    assert all(left <= t <= left + span for t in ticks)
+    assert len({round(b - a, 6) for a, b in pairwise(ticks)}) <= 1
+    for t in ticks:
+        since_midnight = (origin + timedelta(days=t, minutes=1)).time()
+        assert (since_midnight.hour, since_midnight.minute) in {(0, 0), (0, 1)}
