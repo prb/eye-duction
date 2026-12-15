@@ -128,6 +128,22 @@ The report covers both eyes in one pass (each photo is assigned to an eye by its
 
 It uses the same checks as `eye-duction --mode sideways` with default limits, so the two agree on which photos can be measured.
 
+### Exporting to Markdown
+
+To put sideways results for both eyes into a notes folder (for example an Obsidian vault):
+
+```bash
+uv run eye-duction-export images ~/vault/eye-duction
+```
+
+This writes:
+
+- `eye-duction-<date>.md` — a note for the latest sitting, with one row per measured photo and the charts.
+- `eye-duction-data.md` — a table of every sitting, newest first, with a row per eye.
+- `eye-duction-timeline-right.png` and `eye-duction-timeline-left.png` — the timeline charts. The trend and projection are left off unless you pass `--trend`, because a change in head turn between days can look like a trend.
+
+Re-running is safe: only the block between the `eye-duction:start` and `eye-duction:end` comments is replaced, so anything you write elsewhere in the files is kept. If you remove or damage those markers, the file is left alone. The export contains no photos, photo names, or local paths.
+
 ### Sideways Capture Setup & Photo Tips
 
 Sideways mode mirrors the bedside duction exam with the roles swapped: the visual target stays fixed while your head turns, so head yaw approximates the gaze angle your eye is asked to reach. For reproducible daily numbers:

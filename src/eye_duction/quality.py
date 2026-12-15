@@ -49,13 +49,17 @@ _ERROR_ADVICE: tuple[tuple[str, str], ...] = (
 
 @dataclass(frozen=True)
 class PhotoQuality:
-    """Quality verdict for one photo. `eye` is None when it can't be told or isn't relevant."""
+    """Quality verdict for one photo. `eye` is None when it can't be told or isn't relevant.
+
+    `flags` are short labels for the doubts behind a `CHECK`, matching `advice` one to one.
+    """
 
     filename: str
     timestamp: datetime
     eye: MeasuredEye | None
     status: QualityStatus
     advice: tuple[str, ...] = ()
+    flags: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -70,6 +74,41 @@ class SittingQuality:
 
     def count(self, status: QualityStatus) -> int:
         return sum(1 for p in self.photos if p.status == status)
+
+
+def measure_both_eyes(
+    input_dir: Path,
+    *,
+    reference_dir: Path | None = None,
+    mirrored: bool = False,
+    model_path: Path | None = None,
+    latest_sitting_only: bool = False,
+) -> tuple[list[TimeSeriesRecord], list[TimeSeriesRecord]]:
+    """Run the main sideways measurement for each eye; returns `(right, left)` records.
+
+    Both lists cover the same photos in the same chronological order.
+    """
+    straight_ref, other_ref = resolve_reference_paths(
+        reference_dir=reference_dir,
+        straight_path=None,
+        other_eye_path=None,
+        no_calibrate=False,
+    )
+
+    def _measure(eye: MeasuredEye) -> list[TimeSeriesRecord]:
+        records, _ = process_directory(
+            input_dir,
+            model_path=model_path,
+            mode="sideways",
+            eye=eye,
+            straight_ref_path=straight_ref,
+            other_eye_ref_path=other_ref,
+            mirrored=mirrored,
+            latest_sitting_only=latest_sitting_only,
+        )
+        return records
+
+    return _measure("right"), _measure("left")
 
 
 def _error_advice(message: str) -> str:
@@ -89,15 +128,20 @@ def _unusable_advice(rec: TimeSeriesRecord) -> str:
     return _error_advice(rec.error)
 
 
-def _doubts(rec: TimeSeriesRecord, sitting: Sequence[TimeSeriesRecord]) -> tuple[str, ...]:
-    """Reasons to double-check a measured photo, given the sitting's shots of the same eye."""
-    doubts: list[str] = []
+def _doubts(rec: TimeSeriesRecord, sitting: Sequence[TimeSeriesRecord]) -> list[tuple[str, str]]:
+    """`(flag, advice)` reasons to double-check a photo, given the sitting's shots of its eye."""
+    doubts: list[tuple[str, str]] = []
     if rec.head_yaw_deg is not None and abs(rec.head_yaw_deg) > STEEP_YAW_DEG:
-        doubts.append(f"head turn {abs(rec.head_yaw_deg):.0f}° is steep: turn less, {_AIM}")
+        doubts.append(
+            ("steep turn", f"head turn {abs(rec.head_yaw_deg):.0f}° is steep: turn less, {_AIM}")
+        )
     if rec.eye_width_px is not None and rec.eye_width_px < NARROW_EYE_WIDTH_PX:
         doubts.append(
-            f"eye only just wide enough ({rec.eye_width_px:.0f} px, "
-            f"need {MIN_EYE_WIDTH_PX:.0f}): move closer"
+            (
+                "small in frame",
+                f"eye only just wide enough ({rec.eye_width_px:.0f} px, "
+                f"need {MIN_EYE_WIDTH_PX:.0f}): move closer",
+            )
         )
     if rec.score is not None and rec.head_yaw_deg is not None:
         peers = [
@@ -113,10 +157,13 @@ def _doubts(rec: TimeSeriesRecord, sitting: Sequence[TimeSeriesRecord]) -> tuple
             typical = statistics.median(peers)
             if abs(rec.score - typical) > SCORE_DISAGREEMENT:
                 doubts.append(
-                    f"score {rec.score:.2f} against {typical:.2f} at a similar head turn: "
-                    "take another"
+                    (
+                        "readings disagree",
+                        f"score {rec.score:.2f} against {typical:.2f} at a similar head turn: "
+                        "take another",
+                    )
                 )
-    return tuple(doubts)
+    return doubts
 
 
 def _assess_photo(
@@ -141,7 +188,14 @@ def _assess_photo(
             rec.filename, rec.timestamp, rec.eye, "RETAKE", (_unusable_advice(rec),)
         )
     doubts = _doubts(rec, [pair[0] if yaw > 0.0 else pair[1] for pair in sitting])
-    return PhotoQuality(rec.filename, rec.timestamp, rec.eye, "CHECK" if doubts else "OK", doubts)
+    return PhotoQuality(
+        rec.filename,
+        rec.timestamp,
+        rec.eye,
+        "CHECK" if doubts else "OK",
+        advice=tuple(advice for _, advice in doubts),
+        flags=tuple(flag for flag, _ in doubts),
+    )
 
 
 def assess_quality(
@@ -195,6 +249,27 @@ def format_report(sittings: Sequence[SittingQuality]) -> str:
     return "\n\n".join(blocks)
 
 
+def add_measurement_arguments(parser: argparse.ArgumentParser) -> None:
+    """Add the options shared by commands that measure both eyes."""
+    parser.add_argument(
+        "--reference-dir",
+        type=Path,
+        default=Path("reference"),
+        help="Directory containing the STRAIGHT calibration photo (default: reference)",
+    )
+    parser.add_argument(
+        "--mirrored",
+        action="store_true",
+        help="Set if selfie images are horizontally mirrored",
+    )
+    parser.add_argument(
+        "--model",
+        type=Path,
+        default=None,
+        help="Optional path to MediaPipe face_landmarker.task model file",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Create the CLI argument parser."""
     parser = argparse.ArgumentParser(
@@ -215,51 +290,21 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--latest", action="store_true", help="Check only the most recent sitting (faster)"
     )
-    parser.add_argument(
-        "--reference-dir",
-        type=Path,
-        default=Path("reference"),
-        help="Directory containing the STRAIGHT calibration photo (default: reference)",
-    )
-    parser.add_argument(
-        "--mirrored",
-        action="store_true",
-        help="Set if selfie images are horizontally mirrored",
-    )
-    parser.add_argument(
-        "--model",
-        type=Path,
-        default=None,
-        help="Optional path to MediaPipe face_landmarker.task model file",
-    )
+    add_measurement_arguments(parser)
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint."""
     args = build_parser().parse_args(argv)
-    straight_ref, other_ref = resolve_reference_paths(
-        reference_dir=args.reference_dir,
-        straight_path=None,
-        other_eye_path=None,
-        no_calibrate=False,
-    )
-
-    def _measure(eye: MeasuredEye) -> list[TimeSeriesRecord]:
-        records, _ = process_directory(
+    try:
+        right, left = measure_both_eyes(
             args.input_dir,
-            model_path=args.model,
-            mode="sideways",
-            eye=eye,
-            straight_ref_path=straight_ref,
-            other_eye_ref_path=other_ref,
+            reference_dir=args.reference_dir,
             mirrored=args.mirrored,
+            model_path=args.model,
             latest_sitting_only=args.latest,
         )
-        return records
-
-    try:
-        right, left = _measure("right"), _measure("left")
     except FileNotFoundError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
