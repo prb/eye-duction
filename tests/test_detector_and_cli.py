@@ -7,6 +7,7 @@ import shutil
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
@@ -14,6 +15,8 @@ import pytest
 from eye_duction.cli import build_parser, main, process_directory
 from eye_duction.detector import (
     DetectionError,
+    EyeDetectionResult,
+    MeasuredEye,
     PoseSkippedError,
     RightEyeDetector,
     calibrate_from_references,
@@ -309,6 +312,13 @@ def test_cli_sideways_mode_end_to_end(tmp_path: Path) -> None:
     assert by_name["IMG_5100.png"]["status"] == "ok"
     assert 0.2 <= float(by_name["IMG_5100.png"]["conjunctiva_gap_mm"]) <= 1.5
 
+    # Ray counts are recorded for every measured sideways row (#25).
+    for row in by_name.values():
+        assert row["conjunctiva_rays_total"] == "9"
+        assert 0 <= int(row["conjunctiva_rays_found"]) <= 9
+    # Visible conjunctiva on a straight-ahead eye is found by most rays.
+    assert int(by_name["straight_copy.jpg"]["conjunctiva_rays_found"]) >= 5
+
 
 def test_sideways_excludes_reference_files_and_skips_under_turned(
     tmp_path: Path,
@@ -348,6 +358,8 @@ def test_sideways_excludes_reference_files_and_skips_under_turned(
     assert rows[0]["status"] == "skipped"
     assert "head not turned enough" in rows[0]["error"]
     assert rows[0]["score"] == ""
+    assert rows[0]["conjunctiva_rays_found"] == ""
+    assert rows[0]["conjunctiva_rays_total"] == ""
     assert float(rows[0]["head_yaw_deg"]) > 5.0
 
 
@@ -402,7 +414,7 @@ def test_sideways_mode_rejects_occluded_or_unrefined_eye(
         monkeypatch.setattr(
             detector,
             "_detect_coarse_landmarks",
-            lambda _rgb: (
+            lambda _rgb, **_kw: (
                 Point2D(100.0, 100.0),
                 Point2D(146.0, 100.0),
                 Point2D(123.0, 100.0),
@@ -418,7 +430,7 @@ def test_sideways_mode_rejects_occluded_or_unrefined_eye(
         monkeypatch.setattr(
             detector,
             "_detect_coarse_landmarks",
-            lambda _rgb: (
+            lambda _rgb, **_kw: (
                 Point2D(100.0, 100.0),
                 Point2D(146.0, 100.0),
                 Point2D(123.0, 100.0),
@@ -436,7 +448,7 @@ def test_sideways_mode_rejects_occluded_or_unrefined_eye(
         monkeypatch.setattr(
             detector,
             "_detect_coarse_landmarks",
-            lambda _rgb: (
+            lambda _rgb, **_kw: (
                 Point2D(100.0, 100.0),
                 Point2D(220.0, 100.0),
                 Point2D(160.0, 100.0),
@@ -452,7 +464,7 @@ def test_sideways_mode_rejects_occluded_or_unrefined_eye(
         monkeypatch.setattr(
             detector,
             "_detect_coarse_landmarks",
-            lambda _rgb: (
+            lambda _rgb, **_kw: (
                 Point2D(100.0, 100.0),
                 Point2D(220.0, 100.0),
                 Point2D(160.0, 100.0),
@@ -468,7 +480,7 @@ def test_sideways_mode_rejects_occluded_or_unrefined_eye(
         monkeypatch.setattr(
             detector,
             "_detect_coarse_landmarks",
-            lambda _rgb: (
+            lambda _rgb, **_kw: (
                 Point2D(100.0, 100.0),
                 Point2D(220.0, 100.0),
                 Point2D(160.0, 100.0),
@@ -592,8 +604,35 @@ def test_cli_prints_note_when_single_day_has_multiple_shots(
     assert "--no-daily" in captured
 
 
-def test_left_eye_mirror_symmetry_axial_and_sideways() -> None:
-    """Running eye='left' on a horizontally flipped photo mirrors right-eye geometry & pose."""
+CoarseLandmarks = tuple[Point2D, Point2D, Point2D, float, bool, HeadPose | None]
+
+
+def _mirror_coarse(coarse: CoarseLandmarks, width: int) -> CoarseLandmarks:
+    """Mirror coarse landmarks (and anatomical pose) as a perfectly flip-consistent detector."""
+    lat, med, iris, iris_r, full_face, pose = coarse
+    max_x = float(width - 1)
+    mirrored_pose = (
+        HeadPose(yaw_deg=-pose.yaw_deg, pitch_deg=pose.pitch_deg, roll_deg=-pose.roll_deg)
+        if pose is not None
+        else None
+    )
+    return (
+        Point2D(max_x - lat.x, lat.y),
+        Point2D(max_x - med.x, med.y),
+        Point2D(max_x - iris.x, iris.y),
+        iris_r,
+        full_face,
+        mirrored_pose,
+    )
+
+
+def test_left_eye_mirror_symmetry_axial_and_sideways(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Given flip-consistent landmarks, eye='left' on a flipped photo mirrors eye='right' exactly.
+
+    MediaPipe itself is not exactly flip-equivariant, so the refinement pipeline's symmetry is
+    checked with landmarks that are mirror-consistent by construction; the real detector is
+    then checked to agree within a small tolerance.
+    """
     rgb = load_image_rgb(SAMPLE_IMAGE)
     rgb_flipped = np.ascontiguousarray(rgb[:, ::-1, :])
     width = rgb.shape[1]
@@ -613,8 +652,41 @@ def test_left_eye_mirror_symmetry_axial_and_sideways() -> None:
             mode="axial",
             eye="left",
         )
-        assert cal_l.straight_ahead_ratio == pytest.approx(cal_r.straight_ahead_ratio, abs=1e-6)
-        assert cal_l.buried_pupil_ratio is not None
+        # Both eyes are measured on the same images, so the STRAIGHT anchor does not depend on
+        # `eye`. OTHER_EYE.png abducts the left eye, so it only anchors 0.0 for the right eye.
+        assert cal_l.straight_ahead_ratio == pytest.approx(cal_r.straight_ahead_ratio, abs=1e-12)
+        assert cal_r.buried_pupil_ratio is not None
+        assert cal_l.buried_pupil_ratio is None
+        cal_sw = calibrate_from_references(
+            detector,
+            straight_path=STRAIGHT_REF,
+            mode="sideways",
+            eye="left",
+        )
+        cal_sw_r = calibrate_from_references(
+            detector,
+            straight_path=STRAIGHT_REF,
+            mode="sideways",
+            eye="right",
+        )
+        assert cal_sw.straight_gap_over_2r == pytest.approx(cal_sw_r.straight_gap_over_2r)
+
+        # Real detector: left eye on the flipped photo agrees closely with the right eye.
+        approx_r = detector.detect_rgb(rgb, calibration=cal_r, mode="axial", eye="right")
+        approx_l = detector.detect_rgb(rgb_flipped, calibration=cal_r, mode="axial", eye="left")
+        assert approx_r.measurement is not None and approx_l.measurement is not None
+        assert approx_l.measurement.score == pytest.approx(approx_r.measurement.score, abs=0.1)
+
+        right_coarse = detector._detect_coarse_landmarks(rgb, eye="right")
+
+        def _flip_consistent(img: np.ndarray, *, eye: MeasuredEye = "right") -> CoarseLandmarks:
+            if eye == "left":
+                assert np.array_equal(img, rgb_flipped)
+                return _mirror_coarse(right_coarse, width)
+            assert np.array_equal(img, rgb)
+            return right_coarse
+
+        monkeypatch.setattr(detector, "_detect_coarse_landmarks", _flip_consistent)
 
         # Axial mode exact mirror symmetry
         res_r = detector.detect_rgb(rgb, calibration=cal_r, mode="axial", eye="right")
@@ -644,12 +716,6 @@ def test_left_eye_mirror_symmetry_axial_and_sideways() -> None:
         )
 
         # Sideways mode exact mirror symmetry (including equator axis & overlay rendering)
-        cal_sw = calibrate_from_references(
-            detector,
-            straight_path=STRAIGHT_REF,
-            mode="sideways",
-            eye="left",
-        )
         sw_r = detector.detect_rgb(rgb, calibration=cal_sw, mode="sideways", eye="right")
         sw_l = detector.detect_rgb(rgb_flipped, calibration=cal_sw, mode="sideways", eye="left")
         assert sw_r.sideways is not None and sw_l.sideways is not None
@@ -669,23 +735,166 @@ def test_left_eye_mirror_symmetry_axial_and_sideways() -> None:
         assert ov_l.shape[0] > 100 and ov_l.shape[1] > 100
 
 
+def test_both_eyes_share_one_landmark_detection_on_the_input_image(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both eyes of one photo use the same MediaPipe pass over the un-mirrored input (#26)."""
+    rgb = load_image_rgb(STRAIGHT_REF)  # full face: both eyes in frame
+    with RightEyeDetector(allow_download=False) as detector:
+        real_coarse = detector._detect_coarse_landmarks
+        seen: list[tuple[str, bool]] = []
+
+        def _spy(img: np.ndarray, *, eye: MeasuredEye = "right") -> CoarseLandmarks:
+            seen.append((eye, bool(np.array_equal(img, rgb))))
+            return real_coarse(img, eye=eye)
+
+        monkeypatch.setattr(detector, "_detect_coarse_landmarks", _spy)
+        res_r = detector.detect_rgb(rgb, mode="axial", eye="right")
+        res_l = detector.detect_rgb(rgb, mode="axial", eye="left")
+
+    # Landmarks were always requested on the input image itself, never a mirrored copy.
+    assert seen == [("right", True), ("left", True)]
+    # One detection per photo means both eyes report the identical anatomical head pose.
+    assert res_r.head_pose is not None and res_l.head_pose is not None
+    assert res_l.head_pose == res_r.head_pose
+    assert res_l.full_face == res_r.full_face
+    # The two eyes sit on opposite halves of the face in the input image.
+    assert res_r.geometry.pupil_center.x < res_l.geometry.pupil_center.x
+
+
+def test_eye_outside_the_image_is_rejected() -> None:
+    """A single-eye close-up of the right eye cannot be measured as the left eye."""
+    rgb = load_image_rgb(SAMPLE_IMAGE)  # right-eye close-up; left-eye mesh is off-image
+    with RightEyeDetector(allow_download=False) as detector:
+        assert detector.detect_rgb(rgb, mode="axial", eye="right").measurement is not None
+        with pytest.raises(DetectionError, match="left eye is not inside the image"):
+            detector.detect_rgb(rgb, mode="axial", eye="left")
+
+
+def test_close_up_padding_is_the_same_for_both_eyes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Padding fallbacks cover right- and left-eye close-ups in one eye-independent order.
+
+    Both eyes of a photo must come from the same detection (#26), so the sequence of canvases
+    MediaPipe sees cannot depend on `eye`.
+    """
+    rgb = np.full((80, 60, 3), 200, dtype=np.uint8)
+    w = rgb.shape[1]
+
+    class _NoFace:
+        def __init__(self) -> None:
+            self.canvases: list[np.ndarray] = []
+
+        def detect(self, image: Any) -> SimpleNamespace:  # mp.Image
+            self.canvases.append(np.asarray(image.numpy_view()).copy())
+            return SimpleNamespace(face_landmarks=[], facial_transformation_matrixes=[])
+
+        def close(self) -> None:
+            pass
+
+    seen: dict[str, list[np.ndarray]] = {}
+    eyes: tuple[MeasuredEye, ...] = ("right", "left")
+    with RightEyeDetector(allow_download=False) as detector:
+        for eye in eyes:
+            spy = _NoFace()
+            monkeypatch.setattr(detector, "_landmarker", spy)
+            with pytest.raises(DetectionError, match="No face landmarks"):
+                detector._detect_coarse_landmarks(rgb, eye=eye)
+            seen[eye] = spy.canvases
+        monkeypatch.undo()
+
+    assert len(seen["right"]) == len(seen["left"]) == 5
+    for a, b in zip(seen["right"], seen["left"], strict=True):
+        assert np.array_equal(a, b)
+    canvases = seen["right"]
+    # Right-eye close-up fallback first (gray canvas on the image right) ...
+    assert canvases[1].shape[1] == w + w // 2
+    assert np.all(canvases[1][:, w:] == 128) and np.all(canvases[1][:, :w] == 200)
+    # ... then the mirror-image fallback for a left-eye close-up (gray on the image left).
+    assert canvases[3].shape[1] == w + w // 2
+    assert np.all(canvases[3][:, : w // 2] == 128) and np.all(canvases[3][:, w // 2 :] == 200)
+
+
+def test_other_eye_reference_ignored_when_opposite_eye_not_abducted(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OTHER_EYE taken for the right eye must not break --eye left calibration (#27 review)."""
+    with RightEyeDetector(allow_download=False) as detector:
+        cal_left = calibrate_from_references(
+            detector,
+            straight_path=STRAIGHT_REF,
+            other_eye_path=OTHER_EYE_REF,
+            mode="axial",
+            eye="left",
+        )
+        # In OTHER_EYE.png the right eye is adducted, so it is not a valid 0.0 anchor.
+        assert cal_left.buried_pupil_ratio is None
+        res = detector.detect_rgb(load_image_rgb(STRAIGHT_REF), calibration=cal_left, eye="left")
+        assert res.measurement is not None
+
+        calls: list[Path] = []
+        real_detect_file = detector.detect_file
+
+        def _spy(path: Path, **kwargs: Any) -> EyeDetectionResult:
+            calls.append(path)
+            return real_detect_file(path, **kwargs)
+
+        monkeypatch.setattr(detector, "detect_file", _spy)
+        calibrate_from_references(
+            detector,
+            straight_path=STRAIGHT_REF,
+            other_eye_path=OTHER_EYE_REF,
+            mode="sideways",
+            eye="right",
+        )
+        assert OTHER_EYE_REF not in calls  # unused in sideways mode, so never detected
+
+    from PIL import Image
+
+    input_dir = tmp_path / "images"
+    input_dir.mkdir()
+    # Re-encoded (not byte-identical), so it is not excluded as a calibration reference.
+    Image.fromarray(load_image_rgb(STRAIGHT_REF)).save(input_dir / "straight_left.jpg", quality=95)
+    out_csv = tmp_path / "left_axial.csv"
+    rc = main(
+        [
+            str(input_dir),
+            "--eye",
+            "left",
+            "--calibrate-straight",
+            str(STRAIGHT_REF),
+            "--calibrate-other-eye",
+            str(OTHER_EYE_REF),
+            "--no-overlays",
+            "--output",
+            str(out_csv),
+        ]
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "OTHER_EYE.png was not used for the 0.0 anchor: the right eye is not abducted" in out
+    with out_csv.open(encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    assert [r["status"] for r in rows] == ["ok"]
+
+
 def test_left_eye_sideways_pose_gating_signs(monkeypatch: pytest.MonkeyPatch) -> None:
     """Left-eye sideways gating expects negative yaw and skips positive wrong-way turns."""
     rgb = load_image_rgb(STRAIGHT_REF)
     with RightEyeDetector(allow_download=False) as detector:
-        # Remember: detect_rgb mirrors work_rgb for eye='left', so _detect_coarse_landmarks
-        # sees the mirrored pose (-anatomical_yaw). Returning yaw_deg=-35 in mirrored space
-        # corresponds to anatomical yaw +35 (wrong way for left eye!).
+        # _detect_coarse_landmarks always runs on the input image as given, so it reports the
+        # anatomical pose: yaw +35 is a wrong-way turn for the left eye.
         monkeypatch.setattr(
             detector,
             "_detect_coarse_landmarks",
-            lambda _rgb: (
+            lambda _rgb, **_kw: (
                 Point2D(100.0, 100.0),
                 Point2D(146.0, 100.0),
                 Point2D(123.0, 100.0),
                 10.0,
                 True,
-                HeadPose(yaw_deg=-35.0, pitch_deg=1.0, roll_deg=0.0),
+                HeadPose(yaw_deg=35.0, pitch_deg=1.0, roll_deg=0.0),
             ),
         )
         with pytest.raises(PoseSkippedError, match="head turned the wrong way") as wrong_exc:
@@ -693,17 +902,17 @@ def test_left_eye_sideways_pose_gating_signs(monkeypatch: pytest.MonkeyPatch) ->
         assert wrong_exc.value.head_pose is not None
         assert wrong_exc.value.head_pose.yaw_deg == pytest.approx(35.0)
 
-        # Anatomical yaw -24.9 deg (mirrored +24.9) -> under-turned for left eye (need <= -25)
+        # Anatomical yaw -24.9 deg -> under-turned for left eye (need <= -25)
         monkeypatch.setattr(
             detector,
             "_detect_coarse_landmarks",
-            lambda _rgb: (
+            lambda _rgb, **_kw: (
                 Point2D(100.0, 100.0),
                 Point2D(220.0, 100.0),
                 Point2D(160.0, 100.0),
                 25.0,
                 True,
-                HeadPose(yaw_deg=24.9, pitch_deg=0.0, roll_deg=0.0),
+                HeadPose(yaw_deg=-24.9, pitch_deg=0.0, roll_deg=0.0),
             ),
         )
         with pytest.raises(PoseSkippedError, match=r"need <= -25") as under_exc:
@@ -786,10 +995,42 @@ def test_cli_left_eye_and_mirrored_flag(
         mir_rows = list(csv.DictReader(f))
     assert len(mir_rows) == 1
     assert mir_rows[0]["eye"] == "right"
-    assert float(mir_rows[0]["score"]) == pytest.approx(float(left_rows[0]["score"]), abs=1e-3)
+    # The left-eye run detected landmarks on the flipped pixels, the mirrored right-eye run on
+    # the un-mirrored pixels. MediaPipe is not exactly flip-equivariant (on this fixture yaw
+    # differs by ~4 deg and the sideways score by ~0.17), so these agree only approximately;
+    # the exact invariant is checked against the original file below.
     assert float(mir_rows[0]["head_yaw_deg"]) == pytest.approx(
-        -float(left_rows[0]["head_yaw_deg"]), abs=0.2
+        -float(left_rows[0]["head_yaw_deg"]), abs=6.0
     )
+    assert float(mir_rows[0]["score"]) == pytest.approx(float(left_rows[0]["score"]), abs=0.3)
+
+    # --mirrored on the flipped file sees exactly the original pixels -> identical result.
+    orig_dir = tmp_path / "original"
+    orig_dir.mkdir()
+    shutil.copy(SAMPLE_IMAGE, orig_dir / "flipped_sample.png")
+    out_orig_csv = tmp_path / "original_right.csv"
+    rc_orig = main(
+        [
+            str(orig_dir),
+            "--eye",
+            "right",
+            "--mode",
+            "sideways",
+            "--min-yaw",
+            "0",
+            "--reference-dir",
+            str(FIXTURES_DIR),
+            "--no-overlays",
+            "--output",
+            str(out_orig_csv),
+        ]
+    )
+    assert rc_orig == 0
+    with out_orig_csv.open(encoding="utf-8") as f:
+        orig_rows = list(csv.DictReader(f))
+    assert len(orig_rows) == 1
+    for col in ("score", "head_yaw_deg", "conjunctiva_rays_found", "conjunctiva_rays_total"):
+        assert mir_rows[0][col] == orig_rows[0][col]
 
 
 def test_reference_exclusion_handles_vanished_file_without_aborting_batch(
