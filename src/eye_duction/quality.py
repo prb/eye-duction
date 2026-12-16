@@ -15,6 +15,7 @@ from eye_duction.cli import TimeSeriesRecord, process_directory, resolve_referen
 from eye_duction.detector import (
     _SIDEWAYS_MIN_EYE_WIDTH_PX,
     _SIDEWAYS_WRONG_WAY_YAW_DEG,
+    SIDEWAYS_STEEP_YAW_DEG,
     MeasuredEye,
 )
 from eye_duction.metadata import parse_photo_booth_filename
@@ -26,8 +27,6 @@ QualityStatus = Literal["OK", "CHECK", "RETAKE", "INFO"]
 # sideways shot. It is the detector's "wrong way" limit, so a turned photo always belongs to
 # exactly one eye.
 FACING_CAMERA_YAW_DEG = abs(_SIDEWAYS_WRONG_WAY_YAW_DEG)
-# The score rises with head turn, so steeper shots are hard to compare between days.
-STEEP_YAW_DEG = 40.0
 MIN_EYE_WIDTH_PX = _SIDEWAYS_MIN_EYE_WIDTH_PX
 NARROW_EYE_WIDTH_PX = 1.1 * MIN_EYE_WIDTH_PX
 # Shots of one eye in one sitting should agree when the head turn is about the same.
@@ -131,7 +130,7 @@ def _unusable_advice(rec: TimeSeriesRecord) -> str:
 def _doubts(rec: TimeSeriesRecord, sitting: Sequence[TimeSeriesRecord]) -> list[tuple[str, str]]:
     """`(flag, advice)` reasons to double-check a photo, given the sitting's shots of its eye."""
     doubts: list[tuple[str, str]] = []
-    if rec.head_yaw_deg is not None and abs(rec.head_yaw_deg) > STEEP_YAW_DEG:
+    if rec.head_yaw_deg is not None and abs(rec.head_yaw_deg) > SIDEWAYS_STEEP_YAW_DEG:
         doubts.append(
             ("steep turn", f"head turn {abs(rec.head_yaw_deg):.0f}° is steep: turn less, {_AIM}")
         )

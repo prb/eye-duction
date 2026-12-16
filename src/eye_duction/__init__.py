@@ -3,6 +3,7 @@
 from eye_duction.detector import (
     DEFAULT_SIDEWAYS_MAX_PITCH_DEG,
     DEFAULT_SIDEWAYS_MIN_YAW_DEG,
+    SIDEWAYS_STEEP_YAW_DEG,
     DetectionError,
     EquatorRaySpan,
     EyeDetectionResult,
@@ -78,6 +79,7 @@ __all__ = [
     "DEFAULT_STRAIGHT_AHEAD_RATIO",
     "DEFAULT_STRAIGHT_GAP_OVER_2R",
     "MEAN_CORNEAL_DIAMETER_MM",
+    "SIDEWAYS_STEEP_YAW_DEG",
     "Calibration",
     "CaptureTimestamp",
     "ClearanceForecast",

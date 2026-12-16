@@ -390,14 +390,33 @@ def test_cli_rejects_invalid_straight_gap_ratio(bad_ratio: str) -> None:
     assert exc_info.value.code == 2
 
 
-def test_cli_rejects_max_yaw_with_sideways_mode(tmp_path: Path) -> None:
-    """Combining --mode sideways with --max-yaw is rejected in both CLI and process_directory."""
+def test_sideways_max_yaw_excludes_steep_turns(tmp_path: Path) -> None:
+    """A sideways shot past --max-yaw is marked excluded but keeps its reading in the CSV."""
+    shutil.copy2(SAMPLE_IMAGE, tmp_path / SAMPLE_IMAGE.name)
+    out_csv = tmp_path / "out.csv"
+    args = [str(tmp_path), "--mode", "sideways", "--reference-dir", str(FIXTURES_DIR)]
+    args += ["--min-yaw", "1", "--max-pitch", "0", "--no-overlays", "-o", str(out_csv)]
+
+    def _row(*extra: str) -> dict[str, str]:
+        assert main([*args, *extra]) == 0
+        with out_csv.open(encoding="utf-8") as f:
+            return next(csv.DictReader(f))
+
+    kept, dropped = _row(), _row("--max-yaw", "5")
+    assert (kept["status"], dropped["status"]) == ("ok", "excluded_yaw")
+    assert dropped["score"] == kept["score"] != ""
+
+
+def test_sideways_max_yaw_must_exceed_min_yaw(tmp_path: Path) -> None:
+    """A sideways --max-yaw at or below --min-yaw would drop every photo, so it is rejected."""
     with pytest.raises(SystemExit) as exc_info:
         main([str(tmp_path), "--mode", "sideways", "--max-yaw", "5"])
     assert exc_info.value.code == 2
 
-    with pytest.raises(ValueError, match="axial mode"):
-        process_directory(tmp_path, mode="sideways", max_yaw_deg=5.0)
+    with pytest.raises(ValueError, match="greater than min_yaw_deg"):
+        process_directory(tmp_path, mode="sideways", max_yaw_deg=25.0)
+    records, _ = process_directory(tmp_path, mode="sideways", max_yaw_deg=25.0, min_yaw_deg=10.0)
+    assert records == []
 
 
 def test_sideways_mode_rejects_occluded_or_unrefined_eye(
