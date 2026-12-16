@@ -624,8 +624,8 @@ def _measure_two_valley_conjunctiva(
 
         r_edge = math.sqrt(max(0.0, iris_radius * iris_radius - y_off * y_off))
 
-        # Valley 1: dark lateral limbus trough near r_edge
-        v1_mask = (s_grid >= r_edge - 0.16 * iris_radius) & (s_grid <= r_edge + 0.06 * iris_radius)
+        # Valley 1: dark lateral limbus trough at/inside r_edge (never out in the canthus crease)
+        v1_mask = (s_grid >= r_edge - 0.16 * iris_radius) & (s_grid <= r_edge + 0.02 * iris_radius)
         if not np.any(v1_mask):
             ray_spans.append(EquatorRaySpan(y_off, 0.0, 0.0, False))
             continue
@@ -1255,8 +1255,8 @@ def render_debug_overlay(
         )
         cv2.circle(crop_bgr, _pt(pup), 3, (0, 0, 255), -1, cv2.LINE_AA)
 
-        # Draw orange equator-ray wedge when consensus is reached (keeps 0.0 mm overlays clean)
-        if sw_m.valid_rays >= _SIDEWAYS_MIN_VALID_RAYS:
+        # Draw orange equator-ray wedge when positive gap is detected (keeps 0.0 mm overlays clean)
+        if sw_m.gap_px > 0.0:
             for ray in sw.ray_spans:
                 if ray.valid:
                     bx = iri[0] + ray.y_offset_px * nx
@@ -1265,10 +1265,15 @@ def render_debug_overlay(
                     p_end = (bx - ray.end_s_px * ux, by - ray.end_s_px * uy)
                     cv2.line(crop_bgr, _pt(p_start), _pt(p_end), (0, 180, 255), 2, cv2.LINE_AA)
 
+        ray_lbl = (
+            f"Sclera rays: {sw_m.valid_rays}/{sw_m.total_rays} (no gap found)"
+            if sw_m.gap_px == 0.0
+            else f"Rays: {sw_m.valid_rays}/{sw_m.total_rays}"
+        )
         line1 = f"Score: {sw_m.score:.2f} / 4.00 (raw {sw_m.score_raw:.2f})"
         line2 = (
             f"Gap: {sw_m.est_mm:.1f} mm ({sw_m.gap_px:.1f} px, {sw_m.gap_over_2r:.3f} x 2r)  |  "
-            f"Iris R: {sw_m.iris_radius_px:.1f} px  |  Rays: {sw_m.valid_rays}/{sw_m.total_rays}"
+            f"Iris R: {sw_m.iris_radius_px:.1f} px  |  {ray_lbl}"
         )
     else:
         if meas is None:

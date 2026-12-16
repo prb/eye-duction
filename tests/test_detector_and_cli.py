@@ -1067,3 +1067,158 @@ def test_reference_exclusion_handles_vanished_file_without_aborting_batch(
     assert set(by_name) == {SAMPLE_IMAGE.name, "disappeared.png"}
     assert by_name[SAMPLE_IMAGE.name].status == "ok"
     assert by_name["disappeared.png"].status == "error"
+
+
+def test_sideways_valley1_does_not_anchor_in_outer_canthus_crease() -> None:
+    """Valley 1 stays at/inside the limbus so an outer dark crease cannot seed a false rise."""
+    from eye_duction.detector import _measure_two_valley_conjunctiva
+
+    h, w = 120, 200
+    roi = np.zeros((h, w, 3), dtype=np.uint8)
+    roi[:, :] = (100, 130, 185)  # warm skin background (BGR)
+
+    iris = Point2D(75.0, 60.0)
+    iris_r = 32.0
+    mp_lat = Point2D(25.0, 60.0)
+    mp_med = Point2D(155.0, 60.0)
+
+    # Medial sclera patch (cool white, w_n ~= 1.0)
+    roi[40:78, 110:152] = (200, 200, 200)
+
+    yy, xx = np.ogrid[:h, :w]
+    dist = np.hypot(xx - iris.x, yy - iris.y)
+    lateral = xx < iris.x
+
+    # Iris body + limbus edge (w_n ~= 0.40)
+    roi[dist <= iris_r + 1.2] = (80, 80, 80)
+
+    # Darker crease at r_edge + 1.2..2.1 px (inside old +0.06r=1.92 px, outside new +0.02r=0.64 px),
+    # followed by dim cool lid shadow (w_n ~= 0.37: darker than limbus, brighter than the crease)
+    # and a dark outer edge so Valley 2 would also pass if Valley 1 anchored in the crease.
+    roi[lateral & (dist > iris_r + 1.2) & (dist <= iris_r + 2.1)] = (10, 10, 10)
+    roi[lateral & (dist > iris_r + 2.1) & (dist <= iris_r + 9.0)] = (74, 74, 74)
+    roi[lateral & (dist > iris_r + 9.0) & (dist <= iris_r + 14.0)] = (10, 10, 10)
+
+    details = _measure_two_valley_conjunctiva(
+        roi_clean_bgr=roi,
+        mp_lat_roi=mp_lat,
+        mp_med_roi=mp_med,
+        iris_roi=iris,
+        iris_radius=iris_r,
+    )
+    assert details.measurement.gap_px == 0.0
+    assert details.measurement.valid_rays == 0
+
+
+def test_sideways_preserves_thin_sclera_band_starting_past_fitted_radius() -> None:
+    """A thin (3-4 px) sclera sliver rising ~2 px outside fitted r_edge must not become 0.00."""
+    from eye_duction.detector import _measure_two_valley_conjunctiva
+
+    h, w = 120, 200
+    roi = np.zeros((h, w, 3), dtype=np.uint8)
+    roi[:, :] = (100, 130, 185)  # warm skin background (BGR)
+
+    iris = Point2D(75.0, 60.0)
+    iris_r = 27.0
+    mp_lat = Point2D(36.0, 60.0)
+    mp_med = Point2D(148.0, 60.0)
+
+    # Medial sclera patch (cool bright white)
+    roi[45:72, 104:142] = (195, 200, 205)
+
+    yy, xx = np.ogrid[:h, :w]
+    dist = np.hypot(xx - iris.x, yy - iris.y)
+    lateral = xx < iris.x
+
+    # Dark limbus extending ~2 px past fitted radius (e.g. slight radius under-estimate)
+    roi[dist <= iris_r + 2.3] = (48, 46, 44)
+    # Thin ~3.5 px cool sclera sliver rising ~2 px outside fitted r_edge, then dark lid edge
+    roi[lateral & (dist > iris_r + 2.3) & (dist <= iris_r + 6.0)] = (165, 170, 175)
+    roi[lateral & (dist > iris_r + 6.0) & (dist <= iris_r + 10.0)] = (45, 50, 65)
+
+    details = _measure_two_valley_conjunctiva(
+        roi_clean_bgr=roi,
+        mp_lat_roi=mp_lat,
+        mp_med_roi=mp_med,
+        iris_roi=iris,
+        iris_radius=iris_r,
+    )
+    assert details.measurement.valid_rays >= 3
+    assert 2.5 <= details.measurement.gap_px <= 5.5
+
+
+def test_sideways_overlay_omits_orange_wedge_when_gap_is_zero(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Overlays draw the orange sclera wedge only when gap_px > 0 and note when no gap is found."""
+    import cv2
+
+    from eye_duction.detector import EquatorRaySpan, SidewaysDetectionDetails
+    from eye_duction.geometry import EyeGeometry, SidewaysMeasurement
+
+    rgb = np.full((120, 160, 3), 128, dtype=np.uint8)
+    geom = EyeGeometry(
+        lateral_canthus=Point2D(30.0, 60.0),
+        medial_canthus=Point2D(130.0, 60.0),
+        pupil_center=Point2D(70.0, 60.0),
+        pupil_radius=8.0,
+        iris_center=Point2D(70.0, 60.0),
+        iris_radius=22.0,
+    )
+    spans = tuple(EquatorRaySpan(float(y), 22.0, 30.0, True) for y in (-2, 0, 2))
+    orig_put_text = cv2.putText
+
+    def _render_check(gap_px: float, valid_rays: int) -> tuple[int, list[str]]:
+        drawn_text: list[str] = []
+
+        def _capture_text(img: Any, text: str, *args: Any, **kwargs: Any) -> Any:
+            drawn_text.append(text)
+            return orig_put_text(img, text, *args, **kwargs)
+
+        monkeypatch.setattr(cv2, "putText", _capture_text)
+        sw = SidewaysDetectionDetails(
+            measurement=SidewaysMeasurement(
+                gap_px=gap_px,
+                iris_radius_px=22.0,
+                gap_over_2r=gap_px / 44.0,
+                est_mm=gap_px * 11.7 / 44.0,
+                score=min(4.0, (gap_px / 44.0) / 0.35 * 4.0),
+                score_raw=(gap_px / 44.0) / 0.35 * 4.0,
+                valid_rays=valid_rays,
+                total_rays=9,
+            ),
+            ray_spans=spans,
+            axis_u=(1.0, 0.0),
+            axis_n=(0.0, 1.0),
+        )
+        res = EyeDetectionResult(
+            geometry=geom,
+            measurement=None,
+            roi_bounds=(0, 0, 160, 120),
+            full_face=True,
+            pupil_refined=True,
+            iris_refined=True,
+            lateral_canthus_refined=False,
+            medial_canthus_refined=False,
+            head_pose=None,
+            lateral_sclera_area_ratio=0.0,
+            fissure_mask_roi=None,
+            sideways=sw,
+        )
+        overlay = render_debug_overlay(rgb, res)
+        # Orange wedge is BGR (0, 180, 255); exclude the yellow pupil ring (0, 255, 255).
+        is_orange = (
+            (overlay[:, :, 0] < 20)
+            & (overlay[:, :, 1] >= 150)
+            & (overlay[:, :, 1] <= 210)
+            & (overlay[:, :, 2] > 235)
+        )
+        return int(np.count_nonzero(is_orange)), drawn_text
+
+    zero_orange, zero_text = _render_check(gap_px=0.0, valid_rays=3)
+    assert zero_orange == 0
+    assert any("Sclera rays: 3/9 (no gap found)" in line for line in zero_text)
+
+    pos_orange, pos_text = _render_check(gap_px=8.0, valid_rays=3)
+    assert pos_orange > 50
+    assert any("Rays: 3/9" in line and "no gap found" not in line for line in pos_text)
