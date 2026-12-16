@@ -55,6 +55,15 @@ MeasurementMode = Literal["axial", "sideways"]
 MeasuredEye = Literal["right", "left"]
 
 _SIDEWAYS_MIN_VALID_RAYS = 3
+# Upper bound on iris radius / eye width. A steep head turn foreshortens the eye width but not
+# the iris, so this must sit well above the ~0.22 typical of a moderate turn.
+_OBLIQUE_IRIS_MAX_RATIO = 0.36
+# A ray that dips (by this share of the limbus-to-peak rise) and brightens again has crossed
+# either a vessel on the sclera or the lid crease. Past the crease the tissue is warmer than the
+# sclera peak, measured by skin projection (0 = medial sclera, 1 = skin).
+_CREASE_REBOUND = 0.05
+_CREASE_MIN_DIP = 0.10
+_CREASE_WARMING = 0.40
 _SIDEWAYS_MIN_RAY_SPAN_PX = 2.0
 _SIDEWAYS_MIN_EYE_WIDTH_PX = 80.0
 _SIDEWAYS_WRONG_WAY_YAW_DEG = -15.0
@@ -475,7 +484,7 @@ def _refine_iris_oblique(
     pupil_r: float,
     mp_eye_width: float,
 ) -> tuple[Point2D, float] | None:
-    """Fit iris circle for oblique sideways-gaze views (radius up to 0.30 * mp_eye_width).
+    """Fit iris circle for oblique sideways-gaze views (radius up to 0.36 * mp_eye_width).
 
     Combines the always-visible medial arc (-35..+45 deg) with lower (55..125 deg) and
     lateral (150..215 deg) arcs so foreshortened eye width never truncates the face-on iris
@@ -492,7 +501,7 @@ def _refine_iris_oblique(
     cos_b, sin_b = np.cos(b_ang), np.sin(b_ang)
 
     r_min = max(int(pupil_r * 1.9), int(mp_eye_width * 0.17))
-    r_max = int(mp_eye_width * 0.30)
+    r_max = int(mp_eye_width * _OBLIQUE_IRIS_MAX_RATIO)
     if r_max <= r_min + 2:
         return None
 
@@ -655,14 +664,27 @@ def _measure_two_valley_conjunctiva(
         last_cool_idx = start_idx
         cool_miss = 0
         exit_idx = len(s_grid) - 1
+        trough_idx = start_idx
+        hit_crease = False
 
         for idx in range(start_idx, len(s_grid)):
             wv = float(w_prof[idx])
             if bool(cool_enough[idx]):
                 cool_miss = 0
+                if wv < float(w_prof[trough_idx]):
+                    trough_idx = idx
+                trough_w = float(w_prof[trough_idx])
+                if trough_idx > peak_idx and wv >= trough_w + _CREASE_REBOUND:
+                    # Rising again after a dip: a vessel on the sclera, or skin past the crease?
+                    dip = (peak_w - trough_w) / max(1e-6, peak_w - w_v1)
+                    warming = float(t_skin[idx] - t_skin[peak_idx])
+                    if dip >= _CREASE_MIN_DIP and warming >= _CREASE_WARMING:
+                        last_cool_idx = exit_idx = trough_idx
+                        hit_crease = True
+                        break
                 if wv > peak_w:
                     peak_w = wv
-                    peak_idx = idx
+                    peak_idx = trough_idx = idx
                 if wv >= w_v1 + 0.35 * (peak_w - w_v1):
                     last_cool_idx = idx
                 else:
@@ -681,7 +703,7 @@ def _measure_two_valley_conjunctiva(
         )
         min_after_peak = float(np.min(w_prof[peak_idx:look_end]))
         rise = peak_w - w_v1
-        if (peak_w - min_after_peak) < max(0.060, 0.25 * rise):
+        if not hit_crease and (peak_w - min_after_peak) < max(0.060, 0.25 * rise):
             ray_spans.append(EquatorRaySpan(y_off, 0.0, 0.0, False))
             continue
 

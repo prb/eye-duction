@@ -1222,3 +1222,52 @@ def test_sideways_overlay_omits_orange_wedge_when_gap_is_zero(
     pos_orange, pos_text = _render_check(gap_px=8.0, valid_rays=3)
     assert pos_orange > 50
     assert any("Rays: 3/9" in line and "no gap found" not in line for line in pos_text)
+
+
+@pytest.mark.parametrize(
+    ("beyond_is_skin", "expected_gap"), [(True, (3.0, 7.0)), (False, (12, 18))]
+)
+def test_sideways_ray_stops_at_lid_crease_but_crosses_vessels(
+    beyond_is_skin: bool, expected_gap: tuple[float, float]
+) -> None:
+    """The same dip ends the ray when skin lies beyond it, but not when sclera does (#25)."""
+    from eye_duction.detector import _measure_two_valley_conjunctiva
+
+    h, w = 120, 200
+    roi = np.zeros((h, w, 3), dtype=np.uint8)
+    roi[:, :] = (100, 130, 185)  # warm skin background (BGR)
+    iris, iris_r = Point2D(75.0, 60.0), 27.0
+    roi[45:72, 104:142] = (195, 200, 205)  # medial sclera
+
+    yy, xx = np.ogrid[:h, :w]
+    dist = np.hypot(xx - iris.x, yy - iris.y)
+    lateral = xx < iris.x
+    # Dim pink lid tissue that still passes the per-pixel "cool enough" limit, or more sclera.
+    beyond = (118, 148, 172) if beyond_is_skin else (165, 170, 175)
+    roi[lateral & (dist > iris_r) & (dist <= iris_r + 16.0)] = beyond
+    roi[lateral & (dist > iris_r) & (dist <= iris_r + 5.0)] = (165, 170, 175)
+    roi[lateral & (dist > iris_r + 5.0) & (dist <= iris_r + 7.0)] = (85, 90, 95)
+    roi[lateral & (dist > iris_r + 16.0) & (dist <= iris_r + 22.0)] = (30, 32, 40)
+    roi[dist <= iris_r] = (48, 46, 44)
+
+    m = _measure_two_valley_conjunctiva(
+        roi_clean_bgr=roi,
+        mp_lat_roi=Point2D(36.0, 60.0),
+        mp_med_roi=Point2D(148.0, 60.0),
+        iris_roi=iris,
+        iris_radius=iris_r,
+    ).measurement
+    assert m.valid_rays >= 7
+    assert expected_gap[0] <= m.gap_px <= expected_gap[1]
+
+
+def test_oblique_iris_fit_allows_for_foreshortened_eye_width() -> None:
+    """At a steep head turn the iris can exceed 30% of the apparent eye width (#25)."""
+    from eye_duction.detector import _refine_iris_oblique
+
+    yy, xx = np.ogrid[:140, :160]
+    red = np.full((140, 160), 180, dtype=np.uint8)
+    red[np.hypot(xx - 80, yy - 70) <= 28.0] = 60
+    fit = _refine_iris_oblique(red, Point2D(80.0, 70.0), 8.0, 82.0)  # 0.30 * 82 = 24.6
+    assert fit is not None
+    assert fit[1] == pytest.approx(28.0, abs=1.0)
