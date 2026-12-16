@@ -636,7 +636,7 @@ def _measure_two_valley_conjunctiva(
         cool_enough = (t_skin <= 0.62) & (rb_prof <= 0.65 * max(0.08, skin_rb))
 
         # Sclera must rise immediately outside the lateral limbus (prevents jumping lid crease)
-        max_start_s = r_edge + max(1.5, 0.055 * iris_radius)
+        max_start_s = r_edge + max(2.5, 0.09 * iris_radius)
         start_idx: int | None = None
         for idx in range(v1_idx + 1, len(s_grid)):
             if float(s_grid[idx]) > max_start_s:
@@ -1266,7 +1266,7 @@ def render_debug_overlay(
                     cv2.line(crop_bgr, _pt(p_start), _pt(p_end), (0, 180, 255), 2, cv2.LINE_AA)
 
         ray_lbl = (
-            f"Sclera rays: {sw_m.valid_rays}/{sw_m.total_rays} (buried)"
+            f"Sclera rays: {sw_m.valid_rays}/{sw_m.total_rays} (no gap found)"
             if sw_m.gap_px == 0.0
             else f"Rays: {sw_m.valid_rays}/{sw_m.total_rays}"
         )

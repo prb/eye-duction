@@ -1069,76 +1069,90 @@ def test_reference_exclusion_handles_vanished_file_without_aborting_batch(
     assert by_name["disappeared.png"].status == "error"
 
 
-def _make_synthetic_sideways_roi(
-    *,
-    lateral_sclera_px: int = 0,
-    lateral_detached_band: bool = False,
-) -> tuple[np.ndarray[Any, np.dtype[np.uint8]], Point2D, Point2D, Point2D, float]:
-    """Build a synthetic BGR eye ROI for testing sideways limbus-start spill guards."""
+def test_sideways_valley1_does_not_anchor_in_outer_canthus_crease() -> None:
+    """Valley 1 stays at/inside the limbus so an outer dark crease cannot seed a false rise."""
+    from eye_duction.detector import _measure_two_valley_conjunctiva
+
     h, w = 120, 200
     roi = np.zeros((h, w, 3), dtype=np.uint8)
     roi[:, :] = (100, 130, 185)  # warm skin background (BGR)
 
     iris = Point2D(75.0, 60.0)
-    iris_r = 25.0
-    mp_lat = Point2D(40.0, 60.0)
-    mp_med = Point2D(145.0, 60.0)
+    iris_r = 32.0
+    mp_lat = Point2D(25.0, 60.0)
+    mp_med = Point2D(155.0, 60.0)
 
-    # Medial sclera patch (cool bright white)
-    roi[45:72, 100:138] = (195, 200, 205)
+    # Medial sclera patch (cool white, w_n ~= 1.0)
+    roi[40:78, 110:152] = (200, 200, 200)
 
-    if lateral_sclera_px > 0:
-        # Cool sclera band immediately adjacent to the lateral limbus (x=50), then dark canthus
-        x_end = 50
-        x_start = x_end - lateral_sclera_px
-        roi[48:72, x_start:x_end] = (195, 200, 205)
-        roi[48:72, max(0, x_start - 6) : x_start] = (45, 55, 80)
-    elif lateral_detached_band:
-        # Dark lid crease immediately outside the limbus, then a bright band past the crease
-        roi[48:72, 46:50] = (45, 50, 65)
-        roi[48:72, 36:46] = (185, 190, 195)
-        roi[48:72, 30:36] = (45, 50, 65)
-
-    # Dark iris + limbus ring
     yy, xx = np.ogrid[:h, :w]
-    dist_sq = (xx - iris.x) ** 2 + (yy - iris.y) ** 2
-    roi[dist_sq <= iris_r**2] = (70, 65, 55)
-    roi[(dist_sq >= (iris_r - 2.0) ** 2) & (dist_sq <= (iris_r + 0.5) ** 2)] = (35, 35, 35)
+    dist = np.hypot(xx - iris.x, yy - iris.y)
+    lateral = xx < iris.x
 
-    return roi, mp_lat, mp_med, iris, iris_r
+    # Iris body + limbus edge (w_n ~= 0.40)
+    roi[dist <= iris_r + 1.2] = (80, 80, 80)
+
+    # Darker crease at r_edge + 1.2..2.1 px (inside old +0.06r=1.92 px, outside new +0.02r=0.64 px),
+    # followed by dim cool lid shadow (w_n ~= 0.37: darker than limbus, brighter than the crease)
+    # and a dark outer edge so Valley 2 would also pass if Valley 1 anchored in the crease.
+    roi[lateral & (dist > iris_r + 1.2) & (dist <= iris_r + 2.1)] = (10, 10, 10)
+    roi[lateral & (dist > iris_r + 2.1) & (dist <= iris_r + 9.0)] = (74, 74, 74)
+    roi[lateral & (dist > iris_r + 9.0) & (dist <= iris_r + 14.0)] = (10, 10, 10)
+
+    details = _measure_two_valley_conjunctiva(
+        roi_clean_bgr=roi,
+        mp_lat_roi=mp_lat,
+        mp_med_roi=mp_med,
+        iris_roi=iris,
+        iris_radius=iris_r,
+    )
+    assert details.measurement.gap_px == 0.0
+    assert details.measurement.valid_rays == 0
 
 
-def test_sideways_rejects_bright_band_detached_from_limbus() -> None:
-    """Rays reject a bright band separated by a dark lid crease while keeping adjacent sclera."""
+def test_sideways_preserves_thin_sclera_band_starting_past_fitted_radius() -> None:
+    """A thin (3-4 px) sclera sliver rising ~2 px outside fitted r_edge must not become 0.00."""
     from eye_duction.detector import _measure_two_valley_conjunctiva
 
-    detached_roi, mp_lat, mp_med, iris, iris_r = _make_synthetic_sideways_roi(
-        lateral_detached_band=True
-    )
-    detached = _measure_two_valley_conjunctiva(
-        roi_clean_bgr=detached_roi,
+    h, w = 120, 200
+    roi = np.zeros((h, w, 3), dtype=np.uint8)
+    roi[:, :] = (100, 130, 185)  # warm skin background (BGR)
+
+    iris = Point2D(75.0, 60.0)
+    iris_r = 27.0
+    mp_lat = Point2D(36.0, 60.0)
+    mp_med = Point2D(148.0, 60.0)
+
+    # Medial sclera patch (cool bright white)
+    roi[45:72, 104:142] = (195, 200, 205)
+
+    yy, xx = np.ogrid[:h, :w]
+    dist = np.hypot(xx - iris.x, yy - iris.y)
+    lateral = xx < iris.x
+
+    # Dark limbus extending ~2 px past fitted radius (e.g. slight radius under-estimate)
+    roi[dist <= iris_r + 2.3] = (48, 46, 44)
+    # Thin ~3.5 px cool sclera sliver rising ~2 px outside fitted r_edge, then dark lid edge
+    roi[lateral & (dist > iris_r + 2.3) & (dist <= iris_r + 6.0)] = (165, 170, 175)
+    roi[lateral & (dist > iris_r + 6.0) & (dist <= iris_r + 10.0)] = (45, 50, 65)
+
+    details = _measure_two_valley_conjunctiva(
+        roi_clean_bgr=roi,
         mp_lat_roi=mp_lat,
         mp_med_roi=mp_med,
         iris_roi=iris,
         iris_radius=iris_r,
     )
-    assert detached.measurement.gap_px == 0.0
-    assert detached.measurement.valid_rays == 0
-
-    adjacent_roi, mp_lat, mp_med, iris, iris_r = _make_synthetic_sideways_roi(lateral_sclera_px=10)
-    adjacent = _measure_two_valley_conjunctiva(
-        roi_clean_bgr=adjacent_roi,
-        mp_lat_roi=mp_lat,
-        mp_med_roi=mp_med,
-        iris_roi=iris,
-        iris_radius=iris_r,
-    )
-    assert adjacent.measurement.valid_rays >= 7
-    assert 6.0 <= adjacent.measurement.gap_px <= 12.0
+    assert details.measurement.valid_rays >= 3
+    assert 2.5 <= details.measurement.gap_px <= 5.5
 
 
-def test_sideways_overlay_omits_orange_wedge_when_gap_is_zero() -> None:
-    """Overlays draw the orange sclera wedge only when gap_px > 0."""
+def test_sideways_overlay_omits_orange_wedge_when_gap_is_zero(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Overlays draw the orange sclera wedge only when gap_px > 0 and note when no gap is found."""
+    import cv2
+
     from eye_duction.detector import EquatorRaySpan, SidewaysDetectionDetails
     from eye_duction.geometry import EyeGeometry, SidewaysMeasurement
 
@@ -1152,8 +1166,16 @@ def test_sideways_overlay_omits_orange_wedge_when_gap_is_zero() -> None:
         iris_radius=22.0,
     )
     spans = tuple(EquatorRaySpan(float(y), 22.0, 30.0, True) for y in (-2, 0, 2))
+    orig_put_text = cv2.putText
 
-    def _orange_pixels(gap_px: float, valid_rays: int) -> int:
+    def _render_check(gap_px: float, valid_rays: int) -> tuple[int, list[str]]:
+        drawn_text: list[str] = []
+
+        def _capture_text(img: Any, text: str, *args: Any, **kwargs: Any) -> Any:
+            drawn_text.append(text)
+            return orig_put_text(img, text, *args, **kwargs)
+
+        monkeypatch.setattr(cv2, "putText", _capture_text)
         sw = SidewaysDetectionDetails(
             measurement=SidewaysMeasurement(
                 gap_px=gap_px,
@@ -1191,7 +1213,12 @@ def test_sideways_overlay_omits_orange_wedge_when_gap_is_zero() -> None:
             & (overlay[:, :, 1] <= 210)
             & (overlay[:, :, 2] > 235)
         )
-        return int(np.count_nonzero(is_orange))
+        return int(np.count_nonzero(is_orange)), drawn_text
 
-    assert _orange_pixels(gap_px=0.0, valid_rays=3) == 0
-    assert _orange_pixels(gap_px=8.0, valid_rays=3) > 50
+    zero_orange, zero_text = _render_check(gap_px=0.0, valid_rays=3)
+    assert zero_orange == 0
+    assert any("Sclera rays: 3/9 (no gap found)" in line for line in zero_text)
+
+    pos_orange, pos_text = _render_check(gap_px=8.0, valid_rays=3)
+    assert pos_orange > 50
+    assert any("Rays: 3/9" in line and "no gap found" not in line for line in pos_text)
