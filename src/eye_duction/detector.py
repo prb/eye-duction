@@ -67,7 +67,8 @@ _CREASE_WARMING = 0.40
 _SIDEWAYS_MIN_RAY_SPAN_PX = 2.0
 _SIDEWAYS_MIN_EYE_WIDTH_PX = 80.0
 _SIDEWAYS_WRONG_WAY_YAW_DEG = -15.0
-DEFAULT_SIDEWAYS_MIN_YAW_DEG = 25.0
+# Low enough that a usable shot doesn't need a straining head turn.
+DEFAULT_SIDEWAYS_MIN_YAW_DEG = 20.0
 # The score rises with head turn, so shots steeper than this are hard to compare between days.
 SIDEWAYS_STEEP_YAW_DEG = 40.0
 DEFAULT_SIDEWAYS_MAX_PITCH_DEG = 15.0

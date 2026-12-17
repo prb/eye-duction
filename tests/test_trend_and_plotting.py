@@ -1007,12 +1007,12 @@ def _sideways_rec(day: int, yaw: float, *, status: str = "ok") -> TimeSeriesReco
 @pytest.mark.parametrize(
     ("eye", "min_yaw", "max_yaw", "panel", "band", "ringed_days"),
     [
-        ("right", None, None, True, "Target yaw (25 to 40 deg)", [1]),
-        ("left", None, None, True, "Target yaw (-25 to -40 deg)", [1]),
+        ("right", None, None, True, "Target yaw (20 to 40 deg)", [1]),
+        ("left", None, None, True, "Target yaw (-20 to -40 deg)", [1]),
         ("left", 0.0, None, True, "Target yaw (0 to -40 deg)", [1]),
         ("right", None, None, False, None, [1]),  # rings don't depend on the pose panel
-        ("right", None, 35.0, True, "Target yaw (25 to 35 deg)", [1]),
-        ("right", None, 60.0, True, "Target yaw (25 to 40 deg)", [1]),  # limit is not the target
+        ("right", None, 35.0, True, "Target yaw (20 to 35 deg)", [1]),
+        ("right", None, 60.0, True, "Target yaw (20 to 40 deg)", [1]),  # limit is not the target
         ("right", 42.0, None, True, "Accepted yaw (>=42 deg)", []),  # steep turns asked for
     ],
 )
