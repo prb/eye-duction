@@ -330,7 +330,7 @@ def test_sideways_excludes_reference_files_and_skips_under_turned(
     # Exact byte copy of STRAIGHT_REF under a different filename -> excluded by content hash
     shutil.copy2(STRAIGHT_REF, input_dir / "copied_straight.png")
     shutil.copy2(OTHER_EYE_REF, input_dir / OTHER_EYE_REF.name)
-    shutil.copy2(SAMPLE_IMAGE, input_dir / SAMPLE_IMAGE.name)  # yaw ~ +11.5 < default 25
+    shutil.copy2(SAMPLE_IMAGE, input_dir / SAMPLE_IMAGE.name)  # yaw ~ +11.5 < default 20
 
     out_csv = tmp_path / "measurements.csv"
     exit_code = main(
@@ -414,8 +414,8 @@ def test_sideways_max_yaw_must_exceed_min_yaw(tmp_path: Path) -> None:
     assert exc_info.value.code == 2
 
     with pytest.raises(ValueError, match="greater than min_yaw_deg"):
-        process_directory(tmp_path, mode="sideways", max_yaw_deg=25.0)
-    records, _ = process_directory(tmp_path, mode="sideways", max_yaw_deg=25.0, min_yaw_deg=10.0)
+        process_directory(tmp_path, mode="sideways", max_yaw_deg=20.0)
+    records, _ = process_directory(tmp_path, mode="sideways", max_yaw_deg=20.0, min_yaw_deg=10.0)
     assert records == []
 
 
