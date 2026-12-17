@@ -251,6 +251,7 @@ def plot_timeline(
     pose_points: Sequence[PosePoint] | None = None,
     show_pose_panel: bool = False,
     min_yaw_deg: float | None = None,
+    steep_yaw_deg: float | None = None,
     max_pitch_deg: float | None = None,
     eye: Literal["right", "left"] = "right",
 ) -> LinearTrend | None:
@@ -264,6 +265,8 @@ def plot_timeline(
     When `show_pose_panel` is True and `pose_points` is non-empty, individual accepted shots
     are colored by head yaw and a shared-x companion panel underneath displays yaw, pitch,
     the accepted yaw band, and skipped photos as hollow markers.
+    `steep_yaw_deg` closes the top of that band, and accepted shots turned further are ringed
+    on the timeline (with or without the panel) because their scores run high.
     """
     if len(timestamps) != len(scores):
         raise ValueError("timestamps and scores must have equal length")
@@ -277,6 +280,8 @@ def plot_timeline(
         raise ValueError("forecast_days must be non-negative")
     if not timestamps:
         return None
+    if steep_yaw_deg is not None and min_yaw_deg is not None and min_yaw_deg >= steep_yaw_deg:
+        steep_yaw_deg = None  # the caller asked for steep turns, so don't flag them
 
     import matplotlib
 
@@ -897,6 +902,24 @@ def plot_timeline(
             zorder=6,
         )
 
+    if steep_yaw_deg is not None:
+        steep = [
+            ((p.timestamp.timestamp() - origin_sec) / _SECONDS_PER_DAY, p.score)
+            for p in pose_points or ()
+            if not p.skipped and p.score is not None and abs(p.yaw_deg) > steep_yaw_deg
+        ]
+        if steep:
+            ax.scatter(
+                [day for day, _ in steep],
+                [score for _, score in steep],
+                facecolors="none",
+                edgecolors="#c62828",
+                linewidths=1.4,
+                s=105,
+                label=f"Steep head turn (>{steep_yaw_deg:g} deg)",
+                zorder=7,
+            )
+
     if cax is not None and yaw_norm is not None:
         sm = ScalarMappable(norm=yaw_norm, cmap="viridis")
         sm.set_array([])
@@ -991,48 +1014,52 @@ def plot_timeline(
         acc_vis = [(d, p) for d, p in visible if not p.skipped]
         skip_vis = [(d, p) for d, p in visible if p.skipped]
 
+        # Signed edges of the target band; the far edge is open when there is no steep limit.
+        sign = -1.0 if eye == "left" else 1.0
+        near = min_yaw_deg if min_yaw_deg is not None and min_yaw_deg > 0.0 else None
+        far = steep_yaw_deg
+
         pose_vals: list[float] = [0.0]
-        if min_yaw_deg is not None and min_yaw_deg > 0.0:
-            pose_vals.append(-min_yaw_deg if eye == "left" else min_yaw_deg)
+        pose_vals += [sign * edge for edge in (near, far) if edge is not None]
         for _, p in visible:
             pose_vals.append(p.yaw_deg)
             if p.pitch_deg is not None:
                 pose_vals.append(p.pitch_deg)
         p_lo = min(pose_vals) - 6.0
         p_hi = max(pose_vals) + 6.0
-        if min_yaw_deg is not None and min_yaw_deg > 0.0:
+        if near is not None:
             if eye == "left":
-                p_lo = min(p_lo, -min_yaw_deg - 15.0)
+                p_lo = min(p_lo, -near - 15.0)
             else:
-                p_hi = max(p_hi, min_yaw_deg + 15.0)
+                p_hi = max(p_hi, near + 15.0)
         ax_pose.set_ylim(p_lo, p_hi)
 
         ax_pose.axhline(0.0, color="#888888", linestyle=":", linewidth=0.8, alpha=0.6, zorder=1)
-        if min_yaw_deg is not None and min_yaw_deg > 0.0:
-            if eye == "left":
-                band_lo, band_hi = p_lo, -min_yaw_deg
-                thresh_line = -min_yaw_deg
-                band_lbl = f"Accepted yaw (<=-{min_yaw_deg:g} deg)"
+        if near is not None or far is not None:
+            if far is None:
+                outer = p_lo if eye == "left" else p_hi
+                op = "<=-" if eye == "left" else ">="
+                band_lbl = f"Accepted yaw ({op}{near:g} deg)"
             else:
-                band_lo, band_hi = min_yaw_deg, p_hi
-                thresh_line = min_yaw_deg
-                band_lbl = f"Accepted yaw (>={min_yaw_deg:g} deg)"
+                outer = sign * far
+                band_lbl = f"Target yaw ({sign * (near or 0.0) + 0.0:g} to {outer:g} deg)"
             ax_pose.axhspan(
-                band_lo,
-                band_hi,
+                *sorted((sign * (near or 0.0), outer)),
                 color="#2e7d32",
                 alpha=0.10,
                 label=band_lbl,
                 zorder=1,
             )
-            ax_pose.axhline(
-                thresh_line,
-                color="#2e7d32",
-                linestyle="--",
-                linewidth=0.9,
-                alpha=0.55,
-                zorder=2,
-            )
+            for edge in (near, far):
+                if edge is not None:
+                    ax_pose.axhline(
+                        sign * edge,
+                        color="#2e7d32",
+                        linestyle="--",
+                        linewidth=0.9,
+                        alpha=0.55,
+                        zorder=2,
+                    )
         if max_pitch_deg is not None and max_pitch_deg > 0.0:
             ax_pose.axhline(
                 max_pitch_deg,
@@ -1126,7 +1153,8 @@ def plot_timeline(
 
         ax_pose.grid(True, linestyle="--", alpha=0.35)
         ax_pose.legend(
-            loc="lower right",
+            # Opposite side from the target band, so it covers skipped shots, not accepted ones.
+            loc="upper right" if eye == "left" else "lower right",
             frameon=True,
             framealpha=0.9,
             fontsize=7.2,

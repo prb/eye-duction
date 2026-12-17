@@ -22,6 +22,7 @@ import cv2
 from eye_duction.detector import (
     DEFAULT_SIDEWAYS_MAX_PITCH_DEG,
     DEFAULT_SIDEWAYS_MIN_YAW_DEG,
+    SIDEWAYS_STEEP_YAW_DEG,
     DetectionError,
     EyeDetectionResult,
     MeasuredEye,
@@ -307,8 +308,6 @@ def process_directory(
         raise ValueError(f"eye must be 'right' or 'left', got {eye!r}")
     if max_yaw_deg is not None and (not math.isfinite(max_yaw_deg) or max_yaw_deg <= 0.0):
         raise ValueError("max_yaw_deg must be positive")
-    if mode == "sideways" and max_yaw_deg is not None:
-        raise ValueError("max_yaw_deg is only supported in axial mode")
     if mode == "axial" and (min_yaw_deg is not None or max_pitch_deg is not None):
         raise ValueError("min_yaw_deg and max_pitch_deg are only supported in sideways mode")
     if min_yaw_deg is not None and (not math.isfinite(min_yaw_deg) or min_yaw_deg < 0.0):
@@ -325,6 +324,10 @@ def process_directory(
     if mode == "sideways":
         eff_min_yaw = DEFAULT_SIDEWAYS_MIN_YAW_DEG if min_yaw_deg is None else min_yaw_deg
         eff_max_pitch = DEFAULT_SIDEWAYS_MAX_PITCH_DEG if max_pitch_deg is None else max_pitch_deg
+        if max_yaw_deg is not None and max_yaw_deg <= eff_min_yaw:
+            raise ValueError(
+                f"max_yaw_deg ({max_yaw_deg:g}) must be greater than min_yaw_deg ({eff_min_yaw:g})"
+            )
 
     raw_image_paths = list_image_files(input_dir)
     image_paths, excluded_paths = _exclude_reference_files(
@@ -630,6 +633,7 @@ def write_timeline_plot(
     daily_stat: DailyStat = "mean",
     show_pose_panel: bool | None = None,
     min_yaw_deg: float | None = None,
+    max_yaw_deg: float | None = None,
     max_pitch_deg: float | None = None,
 ) -> bool:
     """Plot the duction score time series with optional daily aggregation, trend & pose panel."""
@@ -698,7 +702,7 @@ def write_timeline_plot(
 
     eff_show_pose = (mode == "sideways") if show_pose_panel is None else show_pose_panel
     pose_points: list[PosePoint] | None = None
-    if eff_show_pose:
+    if eff_show_pose or mode == "sideways":
         pts: list[PosePoint] = []
         for r in records:
             if r.head_yaw_deg is None:
@@ -730,6 +734,9 @@ def write_timeline_plot(
         if (mode == "sideways" and min_yaw_deg is None)
         else min_yaw_deg
     )
+    steep_yaw: float | None = None
+    if mode == "sideways":
+        steep_yaw = min(SIDEWAYS_STEEP_YAW_DEG, max_yaw_deg or SIDEWAYS_STEEP_YAW_DEG)
     eff_max_pitch = (
         DEFAULT_SIDEWAYS_MAX_PITCH_DEG
         if (mode == "sideways" and max_pitch_deg is None)
@@ -758,6 +765,7 @@ def write_timeline_plot(
         pose_points=pose_points,
         show_pose_panel=eff_show_pose,
         min_yaw_deg=eff_min_yaw,
+        steep_yaw_deg=steep_yaw,
         max_pitch_deg=eff_max_pitch,
         eye=eye,
     )
@@ -1085,9 +1093,10 @@ def build_parser() -> argparse.ArgumentParser:
         type=_positive_float,
         default=None,
         help=(
-            "Optional max allowed absolute head yaw in degrees (axial mode only); photos "
+            "Optional max allowed absolute head yaw in degrees (default: no limit); photos "
             "exceeding this are marked excluded_yaw in CSV and omitted from the trend and "
-            "timeline chart (photos whose head pose cannot be estimated are kept as ok)"
+            "timeline scores (photos whose head pose cannot be estimated are kept as ok). In "
+            "sideways mode it must be greater than --min-yaw"
         ),
     )
     parser.add_argument(
@@ -1194,10 +1203,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     mode: MeasurementMode = args.mode
     eye: MeasuredEye = args.eye
     if mode == "sideways" and args.max_yaw is not None:
-        parser.error(
-            "--max-yaw is only supported with --mode axial "
-            "(sideways mode uses intentional head turns)"
-        )
+        min_yaw = DEFAULT_SIDEWAYS_MIN_YAW_DEG if args.min_yaw is None else args.min_yaw
+        if args.max_yaw <= min_yaw:
+            parser.error(f"--max-yaw must be greater than --min-yaw ({min_yaw:g}) in sideways mode")
     if mode == "axial" and (args.min_yaw is not None or args.max_pitch is not None):
         parser.error("--min-yaw and --max-pitch are only supported with --mode sideways")
     if args.no_daily and args.daily_stat is not None:
@@ -1304,6 +1312,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         daily_stat=daily_stat,
         show_pose_panel=(mode == "sideways") and not args.no_pose_panel,
         min_yaw_deg=args.min_yaw,
+        max_yaw_deg=args.max_yaw,
         max_pitch_deg=args.max_pitch,
     ):
         print(f"Saved timeline chart to {args.plot}")

@@ -553,6 +553,7 @@ def test_trend_window_with_fewer_than_two_days_draws_no_trend(
         pose_points: list[PosePoint] | None = None,
         show_pose_panel: bool = False,
         min_yaw_deg: float | None = None,
+        steep_yaw_deg: float | None = None,
         max_pitch_deg: float | None = None,
         eye: Literal["right", "left"] = "right",
     ) -> object:
@@ -582,6 +583,7 @@ def test_trend_window_with_fewer_than_two_days_draws_no_trend(
             pose_points=pose_points,
             show_pose_panel=show_pose_panel,
             min_yaw_deg=min_yaw_deg,
+            steep_yaw_deg=steep_yaw_deg,
             max_pitch_deg=max_pitch_deg,
             eye=eye,
         )
@@ -971,3 +973,89 @@ def test_date_ticks_are_evenly_spaced_local_midnights(
     for t in ticks:
         since_midnight = (origin + timedelta(days=t, minutes=1)).time()
         assert (since_midnight.hour, since_midnight.minute) in {(0, 0), (0, 1)}
+
+
+def _sideways_rec(day: int, yaw: float, *, status: str = "ok") -> TimeSeriesRecord:
+    return TimeSeriesRecord(
+        timestamp=datetime(2026, 12, 8 + day, 12, 0, tzinfo=UTC),
+        timestamp_source="filename",
+        filename=f"d{day}.jpg",
+        status=status,
+        error="",
+        score=1.0 + 0.1 * day,
+        score_raw=1.0 + 0.1 * day,
+        pupil_rel_pos=None,
+        conjunctiva_score=None,
+        lateral_sclera_px=5.0,
+        lateral_sclera_ratio=0.1,
+        lateral_sclera_area_ratio=None,
+        eye_width_px=130.0,
+        iris_radius_px=28.0,
+        head_yaw_deg=yaw,
+        head_pitch_deg=0.0,
+        head_roll_deg=0.0,
+        full_face=True,
+        pupil_refined=True,
+        iris_refined=True,
+        lateral_canthus_refined=False,
+        medial_canthus_refined=False,
+        mode="sideways",
+        conjunctiva_gap_mm=1.0,
+    )
+
+
+@pytest.mark.parametrize(
+    ("eye", "min_yaw", "max_yaw", "panel", "band", "ringed_days"),
+    [
+        ("right", None, None, True, "Target yaw (25 to 40 deg)", [1]),
+        ("left", None, None, True, "Target yaw (-25 to -40 deg)", [1]),
+        ("left", 0.0, None, True, "Target yaw (0 to -40 deg)", [1]),
+        ("right", None, None, False, None, [1]),  # rings don't depend on the pose panel
+        ("right", None, 35.0, True, "Target yaw (25 to 35 deg)", [1]),
+        ("right", None, 60.0, True, "Target yaw (25 to 40 deg)", [1]),  # limit is not the target
+        ("right", 42.0, None, True, "Accepted yaw (>=42 deg)", []),  # steep turns asked for
+    ],
+)
+def test_steep_head_turns_are_ringed_and_target_band_is_bounded(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    eye: Literal["right", "left"],
+    min_yaw: float | None,
+    max_yaw: float | None,
+    panel: bool,
+    band: str | None,
+    ringed_days: list[int],
+) -> None:
+    """The target band ends at the steep limit, and accepted shots past it get a ring (#32)."""
+    from matplotlib.figure import Figure
+
+    rings: list[float] = []
+    bands: list[str] = []
+
+    def _spy_savefig(self: Figure, fname: str | Path) -> None:
+        for col in self.axes[0].collections:
+            if str(col.get_label()).startswith("Steep head turn"):
+                rings.extend(float(x) for x, _ in np.asarray(col.get_offsets()))
+        for ax in self.axes[1:]:
+            labels = [str(lbl) for lbl in ax.get_legend_handles_labels()[1]]
+            bands.extend(lbl for lbl in labels if lbl.endswith("deg)"))
+
+    monkeypatch.setattr(Figure, "savefig", _spy_savefig)
+    sign = -1.0 if eye == "left" else 1.0
+    recs = [
+        _sideways_rec(0, sign * 32.0),
+        _sideways_rec(1, sign * 44.0),
+        _sideways_rec(2, sign * 45.0, status="excluded_yaw"),
+        _sideways_rec(3, sign * 33.0),
+    ]
+    assert write_timeline_plot(
+        recs,
+        tmp_path / "chart.png",
+        mode="sideways",
+        eye=eye,
+        show_pose_panel=panel,
+        min_yaw_deg=min_yaw,
+        max_yaw_deg=max_yaw,
+    )
+    assert rings == pytest.approx(ringed_days)
+    assert bands == ([] if band is None else [band])
