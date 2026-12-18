@@ -534,6 +534,8 @@ def _refine_iris_oblique(
         return None
     r_min, r_max = bounds
 
+    # Pad by 2 px on each side for the 4-point radial gradient stencil; the loop below only
+    # scores candidate radii within [r_min, r_max].
     radii = np.arange(max(3, r_min - 2), r_max + 3, 1.0)
     delta = max(4, round(mp_eye_width * 0.045))
 
@@ -821,7 +823,11 @@ def _measure_two_valley_conjunctiva(
         )
         candidates.append((deg, details))
 
+    # Odd-length fans (default 7) yield the exact median; even-length fans take the upper median.
     median_gap = sorted(d.measurement.gap_px for _, d in candidates)[len(candidates) // 2]
+    # Prefer the angle closest to 0 deg on ties (breaking +/-deg ties toward -deg; detect_rgb
+    # flips eye="left" into the right-eye frame before calling this, so left/right mirror
+    # symmetry holds identically while direct mirrored calls agree on gap_px/score).
     _, chosen = min(
         (c for c in candidates if c[1].measurement.gap_px == median_gap),
         key=lambda c: (abs(c[0]), c[0]),
