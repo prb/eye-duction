@@ -676,6 +676,49 @@ def test_auto_gp_prior_is_c1_smooth_across_turnaround_and_matches_local_slope() 
             fit_gp_trend(ts, scores, prior_mean=analysis.recovery, prior_smooth_days=bad_smooth)
 
 
+def test_fast_recovery_stays_inside_gp_68_band_half_day_after_turnaround() -> None:
+    """Default 0.5d smoothing keeps a fast (~1.5d t1/2) recovery fit inside the 68% GP band."""
+    tp, peak, pre_slope, hl = 6.0, 1.75, 0.10, 1.5
+    k = math.log(2.0) / hl
+    days = [float(i) for i in range(10)]
+    noise = [-0.05, 0.08, -0.10, 0.12, -0.08, 0.15, -0.10, 0.08, -0.12, 0.10]
+    scores = [
+        max(
+            0.1,
+            (peak + pre_slope * (d - tp) if d <= tp else peak * math.exp(-k * (d - tp))) + n,
+        )
+        for d, n in zip(days, noise, strict=True)
+    ]
+    counts = [2, 2, 2, 2, 2, 2, 3, 3, 2, 3]
+    sds: list[float | None] = [0.25] * 10
+    ts = _make_ts(days)
+
+    analysis = fit_recovery_analysis(ts, scores, model="auto", obs_counts=counts, obs_std_devs=sds)
+    assert analysis is not None
+    assert analysis.recovery is not None
+    assert analysis.gp is not None
+    assert analysis.recovery.half_life_days is not None
+    assert analysis.recovery.half_life_days < 2.0
+
+    check_day = analysis.recovery.turnaround_day + 0.5
+    rec_val = analysis.recovery.predict(check_day)
+    band68 = analysis.gp.evaluate_band([check_day], confidence=0.68)
+    assert band68.lower[0] <= rec_val <= band68.upper[0]
+
+    # Wider 1.0d smoothing pulls the GP band below the fast recovery fit at turnaround + 0.5d.
+    gp_wide = fit_gp_trend(
+        ts,
+        scores,
+        obs_counts=counts,
+        obs_std_devs=sds,
+        prior_mean=analysis.recovery,
+        prior_smooth_days=1.0,
+    )
+    assert gp_wide is not None
+    wide68 = gp_wide.evaluate_band([check_day], confidence=0.68)
+    assert rec_val > wide68.upper[0]
+
+
 _FAMILIES: tuple[RecoveryFamily, ...] = ("exp-decay", "hinge-linear")
 _VARIANTS: tuple[RecoveryVariant, ...] = ("monotonic", "flat_hinge", "ramp_hinge")
 
