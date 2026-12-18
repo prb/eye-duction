@@ -146,6 +146,8 @@ Re-running is safe: only the block between the `eye-duction:start` and `eye-duct
 
 ### Sideways Capture Setup & Photo Tips
 
+![Overhead view of the sideways setup: camera at eye level on the monitor, head turned about 30 degrees left to a spot on the wall, eyes looking as far right as they can to measure the right eye](docs/sideways_setup.svg)
+
 Sideways mode is deliberately modeled on the bedside duction exam. In the exam, the examiner holds your head still, asks you to look as far as you can to the side, and grades how much white is left showing beside the iris (`0` full, down to `-4` for no movement past the midline). Here you turn your head the other way so the camera can see the eye while it looks as far as it can, and the score reads the same thing the examiner looks at: the visible lateral white. The `0.0`–`4.0` score is modeled on that clinical scale, but it is not calibrated against it. For reproducible daily numbers:
 
 - **Camera:** Keep the camera at eye level and in the same place every session (for example, a phone leaned against the monitor and used as Photo Booth's camera via Continuity Camera). Set your desk or chair height so the lens stays at eye level when you're seated.
