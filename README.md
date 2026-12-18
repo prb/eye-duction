@@ -8,9 +8,13 @@ Track right- or left-eye horizontal abduction (duction) over time from daily sel
 - **`0.0`** — iris fully buried at the eye's outer corner (lateral canthus)
 - **`4.0`** — eye pointing straight forward
 
-![Example verification overlay showing the detected canthi, pupil, iris, and calibrated 0-4 axial ruler](docs/example_overlay.png)
+![Example sideways-mode verification overlays comparing partial abduction (1.39) and no visible gap (0.00)](docs/example_sideways_overlay.png)
 
-*Example verification overlay: blue and magenta dots mark the lateral and medial canthi, the white axis connects them, the yellow ruler marks the calibrated `0`–`4` range, and the red drop-line projects the pupil center onto the ruler.*
+*Sideways-mode verification overlays (`--mode sideways`): green circle marks the fitted oblique iris boundary, yellow marks the pupil, orange equator rays measure visible lateral sclera (`1.39` / `1.2 mm` on the left; `0.00` / no visible gap on the right, where fewer than 3 rays detect a sclera band), and the banner reports detected head pose.*
+
+![Example sideways-mode duction timeline with Gaussian Process recovery curve and companion head-pose panel](docs/example_timeline.png)
+
+*Example sideways timeline (`--mode sideways --trend-model auto`): daily means with min–max whiskers, individual shots colored by head yaw (steep turns `>40°` ringed in red), GP smooth trend with 68%/95% CI cones and BIC-gated exponential recovery fit (provisional example projection), and the companion head-pose panel showing the `20–40°` target yaw band and skipped shots as hollow markers.*
 
 ## How It Works
 
@@ -60,6 +64,10 @@ This writes:
 ### Measurement Modes
 
 - **`--mode axial` (default):** Frontal full-face mode that projects the pupil center onto the lateral-to-medial canthus axis $\overrightarrow{LM}$ (`0.0` = `OTHER_EYE`, `4.0` = `STRAIGHT`). Use `--max-yaw` to exclude shots where your head turned off-axis.
+
+  ![Example axial-mode verification overlay showing the detected canthi, pupil, iris, and calibrated 0-4 ruler](docs/example_overlay.png)
+
+  *Axial-mode verification overlay: blue and magenta dots mark the lateral and medial canthi, the white axis connects them, the yellow ruler marks the calibrated `0`–`4` range, and the red drop-line projects the pupil center onto the ruler.*
 - **`--mode sideways`:** Oblique maximal-gaze mode (analogous to the clinical Kestenbaum limbus test) for photos where you turn your head ~30–35° away from the measured eye and look as far as you can toward the measured eye's side. It gates shots on head pose (`--min-yaw`, default `20°`; `--max-pitch`, default `15°`; pass `0` to disable either; add `--max-yaw` to also leave out steep turns, which is off by default) so wrong-way, straight-on, and overly pitched photos stay in `measurements.csv` as `status=skipped` with an explicit reason instead of polluting the series. Accepted shots fit an oblique-tolerant iris circle (up to `0.36 * W`), white-balance the eye ROI against the medial sclera, and measure visible lateral conjunctiva along 9 equator rays using Two-Valley topology, ending each ray at the lid crease (a dip with warmer, skin-like tissue beyond it). Dividing by the face-on iris diameter `2r` cancels distance and oblique eye-width foreshortening, giving an estimated millimeter readout (`11.7 * gap / (2r)`) and a `0.0`–`4.0` score anchored at `0 mm` (`0.0`) and your `STRAIGHT.*` reference (`4.0`). By default, sideways timeline charts also include a shared-axis head-pose panel beneath the score panel (`--no-pose-panel` to disable) showing yaw, pitch, the 20–40° target yaw band, and skipped photos as hollow markers. Shots turned further than 40° are ringed in red on the timeline.
 
 ### Trend & Recovery Models
