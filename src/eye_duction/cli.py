@@ -996,7 +996,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Measurement mode: 'axial' tracks frontal pupil position along the canthus axis "
             "(default); 'sideways' measures visible lateral conjunctiva normalized by iris "
-            "diameter for oblique head-turned look-at-camera photos"
+            "diameter for oblique head-turned maximal-gaze photos"
         ),
     )
     parser.add_argument(

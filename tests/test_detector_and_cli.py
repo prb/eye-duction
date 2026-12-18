@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import math
 import shutil
 from dataclasses import replace
 from pathlib import Path
@@ -11,6 +12,8 @@ from typing import Any
 
 import numpy as np
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from eye_duction.cli import build_parser, main, process_directory
 from eye_duction.detector import (
@@ -1290,3 +1293,143 @@ def test_oblique_iris_fit_allows_for_foreshortened_eye_width() -> None:
     fit = _refine_iris_oblique(red, Point2D(80.0, 70.0), 8.0, 82.0)  # 0.30 * 82 = 24.6
     assert fit is not None
     assert fit[1] == pytest.approx(28.0, abs=1.0)
+
+
+def test_oblique_iris_floor_prevents_undersized_fit_without_shrinking_large_iris() -> None:
+    """One-sided mp_iris_radius floor blocks undersized inner edges but never shrinks true fits."""
+    from eye_duction.detector import _refine_iris_oblique
+
+    yy, xx = np.ogrid[:140, :160]
+    dist = np.hypot(xx - 80.0, yy - 70.0)
+
+    # 1. Two-step iris (strong inner collarette at r=21, outer limbus at r=27): unconstrained
+    #    gradient locks onto the sharper inner ring (21), while mp_iris_radius=27 enforces
+    #    the lower floor (round(0.95 * 27) = 26) and recovers the true outer limbus (27).
+    two_step = np.full((140, 160), 210, dtype=np.uint8)
+    two_step[dist <= 27.0] = 140
+    two_step[dist <= 21.0] = 30
+    unconstrained = _refine_iris_oblique(two_step, Point2D(80.0, 70.0), 8.0, 110.0)
+    floored = _refine_iris_oblique(two_step, Point2D(80.0, 70.0), 8.0, 110.0, mp_iris_radius=27.0)
+    assert unconstrained is not None and floored is not None
+    assert unconstrained[1] == pytest.approx(21.0, abs=1.0)
+    assert floored[1] == pytest.approx(27.0, abs=1.0)
+
+    # 2. Steep-yaw underestimate (real iris r=27, MediaPipe underestimates at 20.5): the
+    #    one-sided floor must never pull the valid gradient fit downward.
+    single_edge = np.full((140, 160), 190, dtype=np.uint8)
+    single_edge[dist <= 27.0] = 55
+    steep_fit = _refine_iris_oblique(
+        single_edge, Point2D(80.0, 70.0), 8.0, 95.0, mp_iris_radius=20.5
+    )
+    assert steep_fit is not None
+    assert steep_fit[1] == pytest.approx(27.0, abs=1.0)
+
+
+@given(
+    pupil_r=st.floats(min_value=2.0, max_value=25.0, allow_nan=False, allow_infinity=False),
+    eye_w=st.floats(min_value=40.0, max_value=400.0, allow_nan=False, allow_infinity=False),
+    mp_r1=st.one_of(
+        st.none(),
+        st.floats(min_value=-10.0, max_value=200.0),
+    ),
+    mp_r2=st.floats(min_value=0.1, max_value=200.0, allow_nan=False, allow_infinity=False),
+)
+def test_oblique_iris_radius_bounds_properties(
+    pupil_r: float,
+    eye_w: float,
+    mp_r1: float | None,
+    mp_r2: float,
+) -> None:
+    """The one-sided floor never collapses a valid window and is monotone in mp_iris_radius."""
+    from eye_duction.detector import _oblique_iris_radius_bounds
+
+    base = _oblique_iris_radius_bounds(pupil_r, eye_w, mp_iris_radius=None)
+    with_r1 = _oblique_iris_radius_bounds(pupil_r, eye_w, mp_iris_radius=mp_r1)
+    if base is None:
+        assert with_r1 is None
+        return
+
+    assert with_r1 is not None
+    base_min, base_max = base
+    r1_min, r1_max = with_r1
+    assert r1_max == base_max
+    assert base_min <= r1_min <= r1_max - 3
+
+    if mp_r1 is not None and math.isfinite(mp_r1) and mp_r1 > 0.0:
+        with_r2 = _oblique_iris_radius_bounds(pupil_r, eye_w, mp_iris_radius=mp_r2)
+        assert with_r2 is not None
+        if mp_r2 >= mp_r1:
+            assert with_r2[0] >= r1_min
+        else:
+            assert with_r2[0] <= r1_min
+
+
+def test_sideways_axis_fan_rejects_narrow_angle_artifact_and_prefers_zero_on_tie() -> None:
+    """Median across the tilt fan damps narrow-angle corner artifacts and keeps 0 deg on ties."""
+    from eye_duction.detector import _measure_two_valley_conjunctiva
+
+    h, w = 120, 200
+    iris = Point2D(75.0, 60.0)
+    iris_r = 27.0
+    mp_lat = Point2D(36.0, 60.0)
+    mp_med = Point2D(148.0, 60.0)
+
+    yy, xx = np.ogrid[:h, :w]
+    dist = np.hypot(xx - iris.x, yy - iris.y)
+    lateral = xx < iris.x
+
+    # 1. Buried eye with a narrow 2-px bright glint right at the bottom edge of the equator
+    #    band (y = 64..65). A single un-fanned 0 deg sweep catches >= 3 rays and reports a
+    #    false gap, while the majority of the (-3..+3 deg) tilt fan stays clear and returns 0.0.
+    roi_buried = np.zeros((h, w, 3), dtype=np.uint8)
+    roi_buried[:, :] = (100, 130, 185)  # warm skin background
+    roi_buried[45:72, 104:142] = (195, 200, 205)  # medial sclera
+    roi_buried[dist <= iris_r] = (48, 46, 44)
+    roi_buried[64:66, 42:49] = (175, 180, 185)
+    roi_buried[64:66, 37:42] = (35, 38, 45)
+
+    single = _measure_two_valley_conjunctiva(
+        roi_clean_bgr=roi_buried,
+        mp_lat_roi=mp_lat,
+        mp_med_roi=mp_med,
+        iris_roi=iris,
+        iris_radius=iris_r,
+        axis_fan_deg=(0.0,),
+    )
+    fanned = _measure_two_valley_conjunctiva(
+        roi_clean_bgr=roi_buried,
+        mp_lat_roi=mp_lat,
+        mp_med_roi=mp_med,
+        iris_roi=iris,
+        iris_radius=iris_r,
+    )
+    assert single.measurement.gap_px > 0.0
+    assert fanned.measurement.gap_px == 0.0
+
+    # 2. Radially symmetric real sclera band: all fan angles agree, so tie-breaking selects 0 deg.
+    roi_sym = np.zeros((h, w, 3), dtype=np.uint8)
+    roi_sym[:, :] = (100, 130, 185)
+    roi_sym[45:72, 104:142] = (195, 200, 205)
+    roi_sym[lateral & (dist > iris_r) & (dist <= iris_r + 6.0)] = (175, 180, 185)
+    roi_sym[lateral & (dist > iris_r + 6.0) & (dist <= iris_r + 11.0)] = (35, 38, 45)
+    roi_sym[dist <= iris_r] = (48, 46, 44)
+
+    sym_res = _measure_two_valley_conjunctiva(
+        roi_clean_bgr=roi_sym,
+        mp_lat_roi=mp_lat,
+        mp_med_roi=mp_med,
+        iris_roi=iris,
+        iris_radius=iris_r,
+    )
+    assert sym_res.measurement.gap_px >= 4.0
+    assert sym_res.axis_u == pytest.approx((1.0, 0.0), abs=1e-9)
+
+    with pytest.raises(ValueError, match="at least one angle"):
+        _measure_two_valley_conjunctiva(
+            roi_clean_bgr=roi_sym,
+            mp_lat_roi=mp_lat,
+            mp_med_roi=mp_med,
+            iris_roi=iris,
+            iris_radius=iris_r,
+            axis_fan_deg=(),
+        )
