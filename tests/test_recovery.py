@@ -18,6 +18,8 @@ from eye_duction.plotting import format_clearance_text, format_recovery_summary,
 from eye_duction.recovery import (
     DEFAULT_HOLDOUT_MIN_SLIP,
     RecoveryAnalysis,
+    RecoveryFamily,
+    RecoveryVariant,
     SegmentedRecoveryFit,
     TrendModel,
     fit_gp_trend,
@@ -631,3 +633,140 @@ def test_holdout_bias_requires_positive_slip_to_flag_slipping() -> None:
     # Unavailable slip rate with all-positive holdout -> conservative slipping
     fc_none = _make_fit(None, True).forecast_clearance(threshold=0.2)
     assert fc_none.stability.status == "slipping"
+
+
+def test_auto_gp_prior_is_c1_smooth_across_turnaround_and_matches_local_slope() -> None:
+    """Default softplus prior removes the C0 turnaround kink and keeps local_slope_at_end exact."""
+    days = [float(i) for i in range(10)]
+    scores = [1.0, 1.2, 1.4, 1.65, 1.9, 1.5, 1.15, 0.85, 0.62, 0.45]
+    ts = _make_ts(days)
+
+    analysis = fit_recovery_analysis(ts, scores, model="auto")
+    assert analysis is not None
+    assert analysis.phase == "recovering"
+    assert analysis.recovery is not None
+    assert analysis.gp is not None
+    assert analysis.recovery.variant == "ramp_hinge"
+
+    tp = analysis.recovery.turnaround_day
+    eps = 1e-4
+    left_slope = (analysis.gp.predict(tp) - analysis.gp.predict(tp - eps)) / eps
+    right_slope = (analysis.gp.predict(tp + eps) - analysis.gp.predict(tp)) / eps
+    assert abs(right_slope - left_slope) < 1e-3
+
+    # Contrast with unsmoothed hinge (prior_smooth_days=0.0): slope jumps sharply at turnaround
+    gp_hard = fit_gp_trend(ts, scores, prior_mean=analysis.recovery, prior_smooth_days=0.0)
+    assert gp_hard is not None
+    hard_left = (gp_hard.predict(tp) - gp_hard.predict(tp - eps)) / eps
+    hard_right = (gp_hard.predict(tp + eps) - gp_hard.predict(tp)) / eps
+    assert abs(hard_right - hard_left) > 0.3
+
+    # Analytical local_slope_at_end must match central finite difference of gp.predict
+    end_d = analysis.gp.last_day
+    fd_end = (analysis.gp.predict(end_d + eps) - analysis.gp.predict(end_d - eps)) / (2.0 * eps)
+    assert math.isclose(
+        analysis.gp.local_slope_at_end.rate_per_day,
+        fd_end,
+        rel_tol=1e-4,
+        abs_tol=1e-4,
+    )
+
+    for bad_smooth in (-0.5, math.nan, math.inf):
+        with pytest.raises(ValueError, match="prior_smooth_days"):
+            fit_gp_trend(ts, scores, prior_mean=analysis.recovery, prior_smooth_days=bad_smooth)
+
+
+_FAMILIES: tuple[RecoveryFamily, ...] = ("exp-decay", "hinge-linear")
+_VARIANTS: tuple[RecoveryVariant, ...] = ("monotonic", "flat_hinge", "ramp_hinge")
+
+
+@given(
+    family=st.sampled_from(_FAMILIES),
+    variant=st.sampled_from(_VARIANTS),
+    turnaround_day=st.floats(min_value=1.0, max_value=15.0, allow_nan=False, allow_infinity=False),
+    peak_score=st.floats(min_value=0.8, max_value=3.8, allow_nan=False, allow_infinity=False),
+    pre_slope=st.floats(min_value=0.0, max_value=0.6, allow_nan=False, allow_infinity=False),
+    decay_rate=st.floats(min_value=0.05, max_value=1.0, allow_nan=False, allow_infinity=False),
+    asymptote_frac=st.floats(min_value=0.0, max_value=0.5, allow_nan=False, allow_infinity=False),
+    smooth_days=st.floats(min_value=0.2, max_value=4.0, allow_nan=False, allow_infinity=False),
+    day=st.floats(min_value=-50.0, max_value=80.0, allow_nan=False, allow_infinity=False),
+)
+@settings(max_examples=40, deadline=None)
+def test_gp_smooth_prior_properties(
+    family: RecoveryFamily,
+    variant: RecoveryVariant,
+    turnaround_day: float,
+    peak_score: float,
+    pre_slope: float,
+    decay_rate: float,
+    asymptote_frac: float,
+    smooth_days: float,
+    day: float,
+) -> None:
+    """Smooth GP prior matches scalar/vec, analytical derivative, and exponential tail."""
+    import eye_duction.recovery as rec_mod
+
+    tp = 0.0 if variant == "monotonic" else turnaround_day
+    b_pre = pre_slope if variant == "ramp_hinge" else 0.0
+    asymp = peak_score * asymptote_frac if family == "exp-decay" else 0.0
+    fit = SegmentedRecoveryFit(
+        family=family,
+        variant=variant,
+        origin=_BASE_DT,
+        n=10,
+        turnaround_day=tp,
+        turnaround_date=_BASE_DT + timedelta(days=tp),
+        peak_score=peak_score,
+        pre_slope=b_pre,
+        decay_rate=decay_rate,
+        half_life_days=(math.log(2.0) / decay_rate) if family == "exp-decay" else None,
+        half_life_ci=(None, None),
+        r_squared=0.9,
+        residual_std=0.1,
+        bic=-20.0,
+        delta_bic_vs_null=10.0,
+        post_peak_count=5,
+        asymptote=asymp,
+    )
+
+    val_s = rec_mod._eval_gp_prior_scalar(day, fit, smooth_days)
+    val_v = float(
+        rec_mod._eval_gp_prior_vec(np.asarray([day], dtype=np.float64), fit, smooth_days)[0]
+    )
+    assert math.isfinite(val_s)
+    assert math.isclose(val_s, val_v, rel_tol=1e-10, abs_tol=1e-10)
+
+    # Extreme +/-1e4 days never overflow
+    for extreme in (-1e4, 1e4):
+        assert math.isfinite(rec_mod._eval_gp_prior_scalar(extreme, fit, smooth_days))
+        assert math.isfinite(rec_mod._eval_gp_prior_derivative(extreme, fit, smooth_days))
+
+    # smooth_days == 0.0 or monotonic matches exact unsmoothed recovery curve
+    assert math.isclose(
+        rec_mod._eval_gp_prior_scalar(day, fit, 0.0),
+        fit.predict(day),
+        rel_tol=1e-12,
+        abs_tol=1e-12,
+    )
+    if variant == "monotonic":
+        assert math.isclose(val_s, fit.predict(day), rel_tol=1e-12, abs_tol=1e-12)
+        return
+
+    # Analytical derivative matches central finite difference everywhere for smooth non-monotonic
+    h = 1e-5
+    fd = (
+        rec_mod._eval_gp_prior_scalar(day + h, fit, smooth_days)
+        - rec_mod._eval_gp_prior_scalar(day - h, fit, smooth_days)
+    ) / (2.0 * h)
+    deriv = rec_mod._eval_gp_prior_derivative(day, fit, smooth_days)
+    assert math.isclose(deriv, fd, rel_tol=1e-5, abs_tol=1e-5)
+
+    # Far past turnaround, smooth exp-decay prior converges to the exact exponential recovery tail
+    if family == "exp-decay":
+        far_day = tp + 25.0 * smooth_days
+        assert math.isclose(
+            rec_mod._eval_gp_prior_scalar(far_day, fit, smooth_days),
+            fit.predict(far_day),
+            rel_tol=1e-6,
+            abs_tol=1e-6,
+        )
