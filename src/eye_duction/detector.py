@@ -58,6 +58,12 @@ _SIDEWAYS_MIN_VALID_RAYS = 3
 # Upper bound on iris radius / eye width. A steep head turn foreshortens the eye width but not
 # the iris, so this must sit well above the ~0.22 typical of a moderate turn.
 _OBLIQUE_IRIS_MAX_RATIO = 0.36
+# One-sided lower floor on oblique iris radius relative to MediaPipe's own-eye iris estimate.
+# Guards against undersized fits without ever clamping valid steep-yaw fits downward (#28, #25).
+_OBLIQUE_IRIS_MP_FLOOR_RATIO = 0.95
+# Small symmetric tilt fan (degrees) around the coarse canthus axis. Taking the median gap
+# across these tilts damps MediaPipe's ~1-4 deg canthus-angle jitter at lid-crease boundaries.
+_SIDEWAYS_AXIS_FAN_DEG: tuple[float, ...] = (-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0)
 # A ray that dips (by this share of the limbus-to-peak rise) and brightens again has crossed
 # either a vessel on the sclera or the lid crease. Past the crease the tissue is warmer than the
 # sclera peak, measured by skin projection (0 = medial sclera, 1 = skin).
@@ -481,17 +487,37 @@ def _refine_fissure_and_canthi(
     return final_lat, final_med, lat_ok, med_ok, fissure_mask, lateral_sclera_area_ratio
 
 
+def _oblique_iris_radius_bounds(
+    pupil_r: float,
+    mp_eye_width: float,
+    mp_iris_radius: float | None = None,
+) -> tuple[int, int] | None:
+    """Return valid integer ``(r_min, r_max)`` search bounds for oblique iris fitting."""
+    r_min = max(int(pupil_r * 1.9), int(mp_eye_width * 0.17))
+    r_max = int(mp_eye_width * _OBLIQUE_IRIS_MAX_RATIO)
+    if r_max <= r_min + 2:
+        return None
+    if mp_iris_radius is not None and math.isfinite(mp_iris_radius) and mp_iris_radius > 0.0:
+        floor_r = round(mp_iris_radius * _OBLIQUE_IRIS_MP_FLOOR_RATIO)
+        r_min = max(r_min, min(r_max - 3, floor_r))
+    return r_min, r_max
+
+
 def _refine_iris_oblique(
     red_clean: NDArray[np.uint8],
     pupil_roi: Point2D,
     pupil_r: float,
     mp_eye_width: float,
+    *,
+    mp_iris_radius: float | None = None,
 ) -> tuple[Point2D, float] | None:
     """Fit iris circle for oblique sideways-gaze views (radius up to 0.36 * mp_eye_width).
 
     Combines the always-visible medial arc (-35..+45 deg) with lower (55..125 deg) and
     lateral (150..215 deg) arcs so foreshortened eye width never truncates the face-on iris
-    and buried lateral limbi do not pull the fitted circle off-center.
+    and buried lateral limbi do not pull the fitted circle off-center. When ``mp_iris_radius``
+    is provided, enforces a one-sided lower floor (``0.95 * mp_iris_radius``) to prevent
+    undersized fits without shrinking valid steep-yaw fits downward.
     """
     rh, rw = red_clean.shape[:2]
     red_f = _as_f32(cv2.GaussianBlur(red_clean.astype(np.float32), (3, 3), 0.8))
@@ -503,10 +529,10 @@ def _refine_iris_oblique(
     cos_l, sin_l = np.cos(l_ang), np.sin(l_ang)
     cos_b, sin_b = np.cos(b_ang), np.sin(b_ang)
 
-    r_min = max(int(pupil_r * 1.9), int(mp_eye_width * 0.17))
-    r_max = int(mp_eye_width * _OBLIQUE_IRIS_MAX_RATIO)
-    if r_max <= r_min + 2:
+    bounds = _oblique_iris_radius_bounds(pupil_r, mp_eye_width, mp_iris_radius=mp_iris_radius)
+    if bounds is None:
         return None
+    r_min, r_max = bounds
 
     radii = np.arange(max(3, r_min - 2), r_max + 3, 1.0)
     delta = max(4, round(mp_eye_width * 0.045))
@@ -549,8 +575,10 @@ def _refine_iris_oblique(
     return best_result
 
 
-def _measure_two_valley_conjunctiva(
-    roi_clean_bgr: NDArray[np.uint8],
+def _measure_two_valley_conjunctiva_single(
+    b_raw: NDArray[np.float32],
+    g_raw: NDArray[np.float32],
+    r_raw: NDArray[np.float32],
     mp_lat_roi: Point2D,
     mp_med_roi: Point2D,
     iris_roi: Point2D,
@@ -558,18 +586,8 @@ def _measure_two_valley_conjunctiva(
     *,
     straight_gap_over_2r: float | None = None,
 ) -> SidewaysDetectionDetails:
-    """Measure visible lateral conjunctiva via exposure- and WB-invariant Two-Valley topology.
-
-    Uses the always-visible medial sclera as an in-frame white-balance and reflectance card
-    (`R_n = R / ms_R`, `G_n = G / ms_G`, `B_n = B / ms_B`), then sweeps 9 parallel rays along
-    the iris equator band (`[-0.04r, +0.19r]`) checking for a bright, cool sclera hill bounded
-    by Valley 1 (lateral limbus) and Valley 2 (dark lateral canthus crease).
-    """
-    rh, rw = roi_clean_bgr.shape[:2]
-
-    b_raw = _as_f32(cv2.GaussianBlur(roi_clean_bgr[:, :, 0].astype(np.float32), (3, 3), 0.7))
-    g_raw = _as_f32(cv2.GaussianBlur(roi_clean_bgr[:, :, 1].astype(np.float32), (3, 3), 0.7))
-    r_raw = _as_f32(cv2.GaussianBlur(roi_clean_bgr[:, :, 2].astype(np.float32), (3, 3), 0.7))
+    """Evaluate the 9-ray Two-Valley conjunctiva sweep along a single lateral->medial axis."""
+    rh, rw = b_raw.shape[:2]
 
     dx = mp_med_roi.x - mp_lat_roi.x
     dy = mp_med_roi.y - mp_lat_roi.y
@@ -745,6 +763,70 @@ def _measure_two_valley_conjunctiva(
         axis_u=(ux, uy),
         axis_n=(nx, ny),
     )
+
+
+def _measure_two_valley_conjunctiva(
+    roi_clean_bgr: NDArray[np.uint8],
+    mp_lat_roi: Point2D,
+    mp_med_roi: Point2D,
+    iris_roi: Point2D,
+    iris_radius: float,
+    *,
+    straight_gap_over_2r: float | None = None,
+    axis_fan_deg: tuple[float, ...] = _SIDEWAYS_AXIS_FAN_DEG,
+) -> SidewaysDetectionDetails:
+    """Measure visible lateral conjunctiva via exposure- and WB-invariant Two-Valley topology.
+
+    Uses the always-visible medial sclera as an in-frame white-balance and reflectance card
+    (`R_n = R / ms_R`, `G_n = G / ms_G`, `B_n = B / ms_B`), then sweeps 9 parallel rays along
+    the iris equator band (`[-0.04r, +0.19r]`) checking for a bright, cool sclera hill bounded
+    by Valley 1 (lateral limbus) and Valley 2 (dark lateral canthus crease). Evaluates the
+    sweep across a small symmetric tilt fan around the coarse canthus axis and selects the
+    median ``gap_px`` candidate (preferring the angle closest to ``0`` on ties) so small
+    MediaPipe canthus-angle jitter does not flip rays across the lid crease.
+    """
+    if not axis_fan_deg:
+        raise ValueError("axis_fan_deg must contain at least one angle")
+
+    b_raw = _as_f32(cv2.GaussianBlur(roi_clean_bgr[:, :, 0].astype(np.float32), (3, 3), 0.7))
+    g_raw = _as_f32(cv2.GaussianBlur(roi_clean_bgr[:, :, 1].astype(np.float32), (3, 3), 0.7))
+    r_raw = _as_f32(cv2.GaussianBlur(roi_clean_bgr[:, :, 2].astype(np.float32), (3, 3), 0.7))
+
+    dx = mp_med_roi.x - mp_lat_roi.x
+    dy = mp_med_roi.y - mp_lat_roi.y
+    half_ew = 0.5 * max(1.0, math.hypot(dx, dy))
+    base_ang = math.atan2(dy, dx)
+    mx = 0.5 * (mp_lat_roi.x + mp_med_roi.x)
+    my = 0.5 * (mp_lat_roi.y + mp_med_roi.y)
+
+    candidates: list[tuple[float, SidewaysDetectionDetails]] = []
+    for deg in axis_fan_deg:
+        if deg == 0.0:
+            lat_rot = mp_lat_roi
+            med_rot = mp_med_roi
+        else:
+            ang = base_ang + math.radians(deg)
+            ca, sa = math.cos(ang), math.sin(ang)
+            lat_rot = Point2D(mx - half_ew * ca, my - half_ew * sa)
+            med_rot = Point2D(mx + half_ew * ca, my + half_ew * sa)
+        details = _measure_two_valley_conjunctiva_single(
+            b_raw,
+            g_raw,
+            r_raw,
+            lat_rot,
+            med_rot,
+            iris_roi,
+            iris_radius,
+            straight_gap_over_2r=straight_gap_over_2r,
+        )
+        candidates.append((deg, details))
+
+    median_gap = sorted(d.measurement.gap_px for _, d in candidates)[len(candidates) // 2]
+    _, chosen = min(
+        (c for c in candidates if c[1].measurement.gap_px == median_gap),
+        key=lambda c: (abs(c[0]), c[0]),
+    )
+    return chosen
 
 
 class RightEyeDetector:
@@ -1017,7 +1099,9 @@ class RightEyeDetector:
             pupil_refined = False
 
         if mode == "sideways":
-            iris_res = _refine_iris_oblique(red_clean, pupil_roi, pupil_r, mp_eye_width)
+            iris_res = _refine_iris_oblique(
+                red_clean, pupil_roi, pupil_r, mp_eye_width, mp_iris_radius=mp_iris_r
+            )
             if iris_res is None:
                 raise DetectionError("Sideways mode could not fit oblique iris boundary")
             iris_roi, iris_r = iris_res
