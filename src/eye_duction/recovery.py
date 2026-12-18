@@ -33,6 +33,7 @@ DEFAULT_HOLDOUT_MIN_SLIP = 0.3
 DEFAULT_FLOOR_CI_QUANTILE = 0.16
 DEFAULT_MIN_STABLE_POST_PEAK_DAYS = 5
 DEFAULT_MAX_EXTRAPOLATION_RATIO = 2.0
+DEFAULT_GP_PRIOR_SMOOTH_DAYS = 0.5
 
 _SECONDS_PER_DAY = 86_400.0
 _MAX_FORECAST_DAYS = 36_500.0
@@ -157,6 +158,7 @@ class GaussianProcessTrend:
     last_day: float
     local_slope_at_end: LocalSlope
     prior_mean: SegmentedRecoveryFit | None = None
+    prior_smooth_days: float = DEFAULT_GP_PRIOR_SMOOTH_DAYS
     _obs_days: NDArray[np.float64] = field(
         default_factory=lambda: np.empty(0, dtype=np.float64), repr=False, compare=False
     )
@@ -169,20 +171,12 @@ class GaussianProcessTrend:
 
     def _prior_scalar(self, day: float) -> float:
         if self.prior_mean is not None:
-            return self.prior_mean.predict(day)
+            return _eval_gp_prior_scalar(day, self.prior_mean, self.prior_smooth_days)
         return self.mean_y
 
     def _prior_vec(self, grid: NDArray[np.float64]) -> NDArray[np.float64]:
         if self.prior_mean is not None:
-            return _eval_recovery_vec(
-                grid,
-                family=self.prior_mean.family,
-                turnaround_day=self.prior_mean.turnaround_day,
-                peak_score=self.prior_mean.peak_score,
-                pre_slope=self.prior_mean.pre_slope,
-                decay_rate=self.prior_mean.decay_rate,
-                asymptote=self.prior_mean.asymptote,
-            )
+            return _eval_gp_prior_vec(grid, self.prior_mean, self.prior_smooth_days)
         return np.full_like(grid, self.mean_y)
 
     def _k_vec(self, day: float) -> NDArray[np.float64]:
@@ -599,8 +593,16 @@ def fit_gp_trend(
     obs_std_devs: Sequence[float | None] | None = None,
     trend_window_days: float | None = None,
     prior_mean: SegmentedRecoveryFit | None = None,
+    prior_smooth_days: float = DEFAULT_GP_PRIOR_SMOOTH_DAYS,
 ) -> GaussianProcessTrend | None:
-    """Fit a Matérn-3/2 Gaussian Process smoother to chronological `(timestamps, scores)`."""
+    """Fit a Matérn-3/2 Gaussian Process smoother to chronological `(timestamps, scores)`.
+
+    When ``prior_mean`` is a hinged recovery fit and ``prior_smooth_days > 0``, the prior
+    mean is rounded across the turnaround knot with a C-infinity softplus hinge of width
+    ``prior_smooth_days`` so the posterior curve and CI bands stay smooth over the crest.
+    """
+    if not math.isfinite(prior_smooth_days) or prior_smooth_days < 0.0:
+        raise ValueError("prior_smooth_days must be finite and non-negative")
     prepared = _prepare_series(
         timestamps,
         scores,
@@ -614,15 +616,7 @@ def fit_gp_trend(
     n = len(xs)
     mean_y = float(np.mean(ys))
     if prior_mean is not None:
-        prior_obs = _eval_recovery_vec(
-            xs,
-            family=prior_mean.family,
-            turnaround_day=prior_mean.turnaround_day,
-            peak_score=prior_mean.peak_score,
-            pre_slope=prior_mean.pre_slope,
-            decay_rate=prior_mean.decay_rate,
-            asymptote=prior_mean.asymptote,
-        )
+        prior_obs = _eval_gp_prior_vec(xs, prior_mean, prior_smooth_days)
         centered_y = ys - prior_obs
     else:
         centered_y = ys - mean_y
@@ -731,7 +725,11 @@ def fit_gp_trend(
     last_day = float(xs[-1])
     diff = last_day - xs
     dk = -(3.0 * (sf**2) / (ell**2)) * diff * np.exp(-(_SQRT3 / ell) * np.abs(diff))
-    prior_deriv = prior_mean.derivative(last_day) if prior_mean is not None else 0.0
+    prior_deriv = (
+        _eval_gp_prior_derivative(last_day, prior_mean, prior_smooth_days)
+        if prior_mean is not None
+        else 0.0
+    )
     slope_mean = prior_deriv + float(np.dot(dk, alpha))
     v_dk = np.linalg.solve(chol, dk)
     prior_slope_var = 3.0 * (sf**2) / (ell**2)
@@ -747,10 +745,99 @@ def fit_gp_trend(
         last_day=last_day,
         local_slope_at_end=LocalSlope(rate_per_day=slope_mean, std_error=math.sqrt(slope_var)),
         prior_mean=prior_mean,
+        prior_smooth_days=prior_smooth_days,
         _obs_days=xs,
         _chol=chol,
         _alpha=alpha,
     )
+
+
+def _softplus_parts_scalar(dt: float, smooth_days: float) -> tuple[float, float]:
+    """Return overflow-safe smooth ``(dt_pos, dt_neg)`` satisfying ``dt_pos + dt_neg == dt``."""
+    z = dt / smooth_days
+    if z >= 0.0:
+        log_term = math.log1p(math.exp(-z))
+        return smooth_days * (z + log_term), -smooth_days * log_term
+    log_term = math.log1p(math.exp(z))
+    return smooth_days * log_term, smooth_days * (z - log_term)
+
+
+def _eval_gp_prior_scalar(
+    day: float,
+    prior_mean: SegmentedRecoveryFit,
+    smooth_days: float,
+) -> float:
+    """Evaluate the GP prior mean at ``day`` with optional softplus smoothing at the turnaround."""
+    if prior_mean.variant == "monotonic" or smooth_days <= 0.0:
+        return prior_mean.predict(day)
+    dt_pos, dt_neg = _softplus_parts_scalar(day - prior_mean.turnaround_day, smooth_days)
+    if prior_mean.family == "exp-decay":
+        return (
+            prior_mean.asymptote
+            + (prior_mean.peak_score - prior_mean.asymptote)
+            * math.exp(-prior_mean.decay_rate * dt_pos)
+            + prior_mean.pre_slope * dt_neg
+        )
+    return prior_mean.peak_score - prior_mean.decay_rate * dt_pos + prior_mean.pre_slope * dt_neg
+
+
+def _eval_gp_prior_vec(
+    days: NDArray[np.float64],
+    prior_mean: SegmentedRecoveryFit,
+    smooth_days: float,
+) -> NDArray[np.float64]:
+    """Vectorized evaluation of the GP prior mean with optional softplus turnaround smoothing."""
+    if prior_mean.variant == "monotonic" or smooth_days <= 0.0:
+        return _eval_recovery_vec(
+            days,
+            family=prior_mean.family,
+            turnaround_day=prior_mean.turnaround_day,
+            peak_score=prior_mean.peak_score,
+            pre_slope=prior_mean.pre_slope,
+            decay_rate=prior_mean.decay_rate,
+            asymptote=prior_mean.asymptote,
+        )
+    z = (days - prior_mean.turnaround_day) / smooth_days
+    dt_pos = smooth_days * np.logaddexp(0.0, z)
+    dt_neg = -smooth_days * np.logaddexp(0.0, -z)
+    if prior_mean.family == "exp-decay":
+        return (
+            prior_mean.asymptote
+            + (prior_mean.peak_score - prior_mean.asymptote)
+            * np.exp(-prior_mean.decay_rate * dt_pos)
+            + prior_mean.pre_slope * dt_neg
+        )
+    return prior_mean.peak_score - prior_mean.decay_rate * dt_pos + prior_mean.pre_slope * dt_neg
+
+
+def _eval_gp_prior_derivative(
+    day: float,
+    prior_mean: SegmentedRecoveryFit,
+    smooth_days: float,
+) -> float:
+    """Analytical derivative d/dt of ``_eval_gp_prior_scalar`` at ``day``."""
+    if prior_mean.variant == "monotonic" or smooth_days <= 0.0:
+        return prior_mean.derivative(day)
+    z = (day - prior_mean.turnaround_day) / smooth_days
+    if z >= 0.0:
+        ez_neg = math.exp(-z)
+        sig_pos = 1.0 / (1.0 + ez_neg)
+        sig_neg = ez_neg * sig_pos
+        dt_pos = smooth_days * (z + math.log1p(ez_neg))
+    else:
+        ez_pos = math.exp(z)
+        sig_neg = 1.0 / (1.0 + ez_pos)
+        sig_pos = ez_pos * sig_neg
+        dt_pos = smooth_days * math.log1p(ez_pos)
+    if prior_mean.family == "exp-decay":
+        return (
+            -prior_mean.decay_rate
+            * (prior_mean.peak_score - prior_mean.asymptote)
+            * math.exp(-prior_mean.decay_rate * dt_pos)
+            * sig_pos
+            + prior_mean.pre_slope * sig_neg
+        )
+    return -prior_mean.decay_rate * sig_pos + prior_mean.pre_slope * sig_neg
 
 
 def _eval_recovery_scalar(
