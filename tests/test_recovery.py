@@ -813,3 +813,90 @@ def test_gp_smooth_prior_properties(
             rel_tol=1e-6,
             abs_tol=1e-6,
         )
+
+
+def test_gp_unconfirmed_days_downweighted_without_dropping() -> None:
+    """Unconfirmed days get larger GP noise variance, pulling the curve toward confirmed days."""
+    days = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]
+    scores = [1.30, 1.28, 1.32, 0.00, 1.29, 1.31]  # lone outlier on day 3
+    ts = _make_ts(days)
+
+    gp_none = fit_gp_trend(ts, scores)
+    gp_all_conf = fit_gp_trend(ts, scores, obs_confirmed=[True] * len(days))
+    gp_unconf = fit_gp_trend(ts, scores, obs_confirmed=[True, True, True, False, True, True])
+    assert gp_none is not None
+    assert gp_all_conf is not None
+    assert gp_unconf is not None
+
+    # All-confirmed is bit-for-bit identical to obs_confirmed=None
+    for d in days:
+        m_none, s_none = gp_none.predict_with_std(d)
+        m_all, s_all = gp_all_conf.predict_with_std(d)
+        assert math.isclose(m_none, m_all, rel_tol=1e-12, abs_tol=1e-12)
+        assert math.isclose(s_none, s_all, rel_tol=1e-12, abs_tol=1e-12)
+
+    # Down-weighting day 3 keeps it in n=6, pulls prediction closer to ~1.30, and avoids inflating
+    # global noise on the confirmed days.
+    assert gp_unconf.n == 6
+    m_conf3, _ = gp_all_conf.predict_with_std(3.0)
+    m_unconf3, _ = gp_unconf.predict_with_std(3.0)
+    assert m_unconf3 > m_conf3 + 0.05
+    assert gp_unconf.noise_std < gp_all_conf.noise_std
+
+    # On a clean constant series, marking the final day unconfirmed widens its posterior std.
+    flat = [1.30] * len(days)
+    gp_flat_conf = fit_gp_trend(ts, flat, obs_confirmed=[True] * len(days))
+    gp_flat_unconf = fit_gp_trend(ts, flat, obs_confirmed=[True, True, True, True, True, False])
+    assert gp_flat_conf is not None and gp_flat_unconf is not None
+    assert gp_flat_unconf.predict_with_std(5.0)[1] > gp_flat_conf.predict_with_std(5.0)[1]
+
+    # Also threads cleanly through fit_recovery_analysis(model='auto' / 'gp')
+    rec_gp = fit_recovery_analysis(
+        ts,
+        scores,
+        model="gp",
+        obs_confirmed=[True, True, True, False, True, True],
+    )
+    assert rec_gp is not None and rec_gp.gp is not None
+    assert math.isclose(rec_gp.gp.predict(3.0), m_unconf3, rel_tol=1e-12, abs_tol=1e-12)
+
+    # Validation checks
+    with pytest.raises(ValueError, match="obs_confirmed"):
+        fit_gp_trend(ts, scores, obs_confirmed=[True, False])
+    for bad_scale in (0.5, 0.0, -2.0, math.nan, math.inf):
+        with pytest.raises(ValueError, match="unconfirmed_noise_scale"):
+            fit_gp_trend(ts, scores, unconfirmed_noise_scale=bad_scale)
+
+
+@given(
+    scores=st.lists(
+        st.floats(min_value=0.0, max_value=4.0, allow_nan=False, allow_infinity=False),
+        min_size=3,
+        max_size=10,
+    ),
+    unconf_idx=st.integers(min_value=0, max_value=9),
+    noise_scale=st.floats(min_value=1.0, max_value=4.0, allow_nan=False, allow_infinity=False),
+)
+@settings(max_examples=25, deadline=None)
+def test_gp_unconfirmed_noise_scale_properties(
+    scores: list[float],
+    unconf_idx: int,
+    noise_scale: float,
+) -> None:
+    """Heteroscedastic unconfirmed GP stays finite, nonnegative-std, and matches base at scale=1."""
+    n = len(scores)
+    ts = _make_ts([float(i) for i in range(n)])
+    confirmed = [i != (unconf_idx % n) for i in range(n)]
+
+    gp = fit_gp_trend(ts, scores, obs_confirmed=confirmed, unconfirmed_noise_scale=noise_scale)
+    assert gp is not None
+    assert gp.n == n
+    for d in range(n):
+        mean, std = gp.predict_with_std(float(d))
+        assert math.isfinite(mean)
+        assert math.isfinite(std) and std >= 0.0
+
+    gp_unit = fit_gp_trend(ts, scores, obs_confirmed=confirmed, unconfirmed_noise_scale=1.0)
+    gp_base = fit_gp_trend(ts, scores)
+    assert gp_unit is not None and gp_base is not None
+    assert math.isclose(gp_unit.predict(0.0), gp_base.predict(0.0), rel_tol=1e-12, abs_tol=1e-12)

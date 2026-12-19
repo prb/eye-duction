@@ -9,7 +9,10 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Literal
 
-DailyStat = Literal["mean", "median"]
+DailyStat = Literal["mean", "median", "best2"]
+
+BEST2_YAW_WINDOW_DEG = 5.0
+BEST2_REPEATABILITY_TOL = 0.5
 
 _SECONDS_PER_DAY = 86_400.0
 _MAX_FORECAST_DAYS = (
@@ -28,6 +31,7 @@ class DailyAggregate:
     min_value: float
     max_value: float
     std_dev: float | None  # sample SD when count >= 2, else None
+    confirmed: bool = True  # repeatability flag (best2 requires >=2 similar-yaw shots within tol)
 
 
 @dataclass(frozen=True)
@@ -427,6 +431,9 @@ def aggregate_by_day(
     scores: Sequence[float],
     *,
     stat: DailyStat = "mean",
+    yaws: Sequence[float | None] | None = None,
+    yaw_window_deg: float = BEST2_YAW_WINDOW_DEG,
+    repeatability_tol: float = BEST2_REPEATABILITY_TOL,
     midnight_merge_hours: float = DEFAULT_MIDNIGHT_MERGE_HOURS,
 ) -> list[DailyAggregate]:
     """Group `(timestamps, scores)` by local calendar date (`ts.date()`), sorted chronologically.
@@ -443,46 +450,97 @@ def aggregate_by_day(
 
     Single-shot days preserve their exact timestamp and score; multi-shot days use their
     mean epoch timestamp (preserving the sitting's timezone offset) and the requested
-    summary statistic (`mean` or `median`), along with min/max and sample SD.
+    summary statistic (`mean`, `median`, or `best2`), along with min/max and sample SD.
+
+    For `best2`, only shots within `+/-yaw_window_deg` (default `5.0`) of the sitting's
+    median head yaw compete when yaw data are available, and the daily score is the mean of
+    the two lowest eligible shots (or the lone eligible shot). A `best2` day is marked
+    `confirmed=True` only when at least 2 eligible shots are within `yaw_window_deg` of the
+    sitting's median yaw (or any >=2 shots when yaw is unavailable) and the two lowest agree
+    within `repeatability_tol` (default `0.5`). If an even-count sitting splits wider than
+    `2 * yaw_window_deg` with no shots inside the window, it falls back to the sitting's two
+    lowest scores and marks `confirmed=False`.
     """
     if len(timestamps) != len(scores):
         raise ValueError("timestamps and scores must have equal length")
-    if stat not in ("mean", "median"):
-        raise ValueError(f"stat must be 'mean' or 'median', got {stat!r}")
+    if yaws is not None and len(yaws) != len(timestamps):
+        raise ValueError("yaws must have the same length as timestamps")
+    if stat not in ("mean", "median", "best2"):
+        raise ValueError(f"stat must be 'mean', 'median', or 'best2', got {stat!r}")
+    if not math.isfinite(yaw_window_deg) or yaw_window_deg < 0.0:
+        raise ValueError("yaw_window_deg must be finite and non-negative")
+    if not math.isfinite(repeatability_tol) or repeatability_tol < 0.0:
+        raise ValueError("repeatability_tol must be finite and non-negative")
     if not math.isfinite(midnight_merge_hours) or midnight_merge_hours < 0.0:
         raise ValueError("midnight_merge_hours must be finite and non-negative")
     if not timestamps:
         return []
 
-    ordered: list[tuple[datetime, float]] = []
-    for ts, sc in zip(timestamps, scores, strict=True):
+    ordered: list[tuple[datetime, float, float | None]] = []
+    yaw_iter: Sequence[float | None] = yaws if yaws is not None else (None,) * len(timestamps)
+    for ts, sc, yaw in zip(timestamps, scores, yaw_iter, strict=True):
         val = float(sc)
         if not math.isfinite(val):
             raise ValueError("scores must be finite")
-        ordered.append((ts, val))
+        yaw_val: float | None = None
+        if yaw is not None:
+            yaw_val = float(yaw)
+            if not math.isfinite(yaw_val):
+                raise ValueError("yaws must be finite when provided")
+        ordered.append((ts, val, yaw_val))
 
     groups = group_by_sitting(
         ordered, timestamp=lambda p: p[0], midnight_merge_hours=midnight_merge_hours
     )
 
     aggregates: list[DailyAggregate] = []
-    for day, day_pairs in groups:
-        vals = [v for _, v in day_pairs]
+    for day, day_items in groups:
+        vals = [v for _, v, _ in day_items]
         count = len(vals)
+        confirmed = True
         if count == 1:
-            rep_ts = day_pairs[0][0]
+            rep_ts = day_items[0][0]
             center = vals[0]
             std_dev: float | None = None
+            if stat == "best2":
+                confirmed = False
         else:
-            mean_epoch = sum(t.timestamp() for t, _ in day_pairs) / count
-            tz = day_pairs[0][0].tzinfo
+            mean_epoch = sum(t.timestamp() for t, _, _ in day_items) / count
+            tz = day_items[0][0].tzinfo
             rep_ts = (
                 datetime.fromtimestamp(mean_epoch, tz=tz)
                 if tz is not None
                 else datetime.fromtimestamp(mean_epoch)
             )
-            center = statistics.mean(vals) if stat == "mean" else statistics.median(vals)
             std_dev = statistics.stdev(vals)
+            if stat == "mean":
+                center = statistics.mean(vals)
+            elif stat == "median":
+                center = statistics.median(vals)
+            else:
+                posed_yaws = [y for _, _, y in day_items if y is not None]
+                if posed_yaws:
+                    median_yaw = statistics.median(posed_yaws)
+                    in_window = [
+                        sc
+                        for _, sc, y in day_items
+                        if y is not None and abs(y - median_yaw) <= yaw_window_deg + 1e-9
+                    ]
+                    if len(in_window) >= 2:
+                        in_window.sort()
+                        center = 0.5 * (in_window[0] + in_window[1])
+                        confirmed = (in_window[1] - in_window[0]) <= repeatability_tol + 1e-9
+                    elif len(in_window) == 1:
+                        center = in_window[0]
+                        confirmed = False
+                    else:
+                        all_sorted = sorted(vals)
+                        center = 0.5 * (all_sorted[0] + all_sorted[1])
+                        confirmed = False
+                else:
+                    all_sorted = sorted(vals)
+                    center = 0.5 * (all_sorted[0] + all_sorted[1])
+                    confirmed = (all_sorted[1] - all_sorted[0]) <= repeatability_tol + 1e-9
 
         aggregates.append(
             DailyAggregate(
@@ -493,6 +551,7 @@ def aggregate_by_day(
                 min_value=min(vals),
                 max_value=max(vals),
                 std_dev=std_dev,
+                confirmed=confirmed,
             )
         )
     return aggregates

@@ -18,6 +18,7 @@ from eye_duction.cli import (
     TimeSeriesRecord,
     _compute_records_analysis,
     _compute_records_trend,
+    _print_daily_summary,
     build_parser,
     write_timeline_plot,
 )
@@ -546,6 +547,7 @@ def test_trend_window_with_fewer_than_two_days_draws_no_trend(
         clearance_threshold: float = 0.2,
         obs_counts: list[int] | None = None,
         obs_std_devs: list[float | None] | None = None,
+        obs_confirmed: list[bool] | None = None,
         title: str = "Right Eye Duction Score Time Series",
         raw_points: list[tuple[datetime, float]] | None = None,
         spread_bars: list[tuple[float, float]] | None = None,
@@ -576,6 +578,7 @@ def test_trend_window_with_fewer_than_two_days_draws_no_trend(
             clearance_threshold=clearance_threshold,
             obs_counts=obs_counts,
             obs_std_devs=obs_std_devs,
+            obs_confirmed=obs_confirmed,
             title=title,
             raw_points=raw_points,
             spread_bars=spread_bars,
@@ -1059,3 +1062,289 @@ def test_steep_head_turns_are_ringed_and_target_band_is_bounded(
     )
     assert rings == pytest.approx(ringed_days)
     assert bands == ([] if band is None else [band])
+
+
+def test_aggregate_by_day_best2_yaw_window_and_repeatability() -> None:
+    """best2 averages the 2 lowest shots within +/-5 deg of median yaw and tracks confirmation."""
+    d0 = datetime(2026, 12, 8, 9, 0, tzinfo=UTC)
+    d1 = datetime(2026, 12, 9, 9, 0, tzinfo=UTC)
+    d2 = datetime(2026, 12, 10, 9, 0, tzinfo=UTC)
+    d3 = datetime(2026, 12, 11, 9, 0, tzinfo=UTC)
+    d4 = datetime(2026, 12, 12, 9, 0, tzinfo=UTC)
+    d5 = datetime(2026, 12, 13, 9, 0, tzinfo=UTC)
+
+    ts = [
+        # Day 0: single shot -> unconfirmed
+        d0,
+        # Day 1: 2 shots within +/-5 deg and within 0.5 -> confirmed
+        d1,
+        d1 + timedelta(minutes=2),
+        # Day 2: 2 shots within +/-5 deg but disagreeing (lone 0.00 vs 1.20) -> unconfirmed
+        d2,
+        d2 + timedelta(minutes=2),
+        # Day 3: 4 shots; shallow 20 deg (0.40) excluded from median 32.5 deg
+        # -> best 2 of {1.1, 1.3, 1.9}
+        d3,
+        d3 + timedelta(minutes=1),
+        d3 + timedelta(minutes=2),
+        d3 + timedelta(minutes=3),
+        # Day 4: 3 shots at 20, 30, 42 deg -> only 30 deg in +/-5 deg of median 30 -> unconfirmed
+        d4,
+        d4 + timedelta(minutes=1),
+        d4 + timedelta(minutes=2),
+        # Day 5: 2 shots split 12 deg apart (22, 34 -> median 28, none in +/-5)
+        # -> fallback, unconfirmed
+        d5,
+        d5 + timedelta(minutes=1),
+    ]
+    scores = [
+        1.10,
+        1.20,
+        1.50,
+        0.00,
+        1.20,
+        0.40,
+        1.10,
+        1.30,
+        1.90,
+        0.50,
+        1.40,
+        2.10,
+        0.80,
+        1.10,
+    ]
+    yaws: list[float | None] = [
+        32.0,
+        30.0,
+        34.0,
+        31.0,
+        32.0,
+        20.0,
+        32.0,
+        33.0,
+        34.0,
+        20.0,
+        30.0,
+        42.0,
+        22.0,
+        34.0,
+    ]
+
+    aggs = aggregate_by_day(ts, scores, stat="best2", yaws=yaws)
+    assert len(aggs) == 6
+
+    # Day 0: single shot
+    assert aggs[0].value == pytest.approx(1.10)
+    assert aggs[0].confirmed is False
+
+    # Day 1: 2 tight shots
+    assert aggs[1].value == pytest.approx(1.35)
+    assert aggs[1].confirmed is True
+
+    # Day 2: lone 0.00 disagreeing with 1.20
+    assert aggs[2].value == pytest.approx(0.60)
+    assert aggs[2].confirmed is False
+
+    # Day 3: shallow 20 deg excluded, best 2 of {1.10, 1.30, 1.90} = 1.20
+    assert aggs[3].value == pytest.approx(1.20)
+    assert aggs[3].min_value == pytest.approx(0.40)
+    assert aggs[3].max_value == pytest.approx(1.90)
+    assert aggs[3].confirmed is True
+
+    # Day 4: only the middle-yaw shot sits within +/-5 deg of median 30 deg
+    assert aggs[4].value == pytest.approx(1.40)
+    assert aggs[4].confirmed is False
+
+    # Day 5: split-yaw fallback uses sitting's two lowest but stays unconfirmed
+    assert aggs[5].value == pytest.approx(0.95)
+    assert aggs[5].confirmed is False
+
+    # Without yaws, all shots compete
+    aggs_no_yaw = aggregate_by_day(ts[5:9], scores[5:9], stat="best2")
+    assert len(aggs_no_yaw) == 1
+    assert aggs_no_yaw[0].value == pytest.approx(0.75)  # mean(0.40, 1.10)
+    assert aggs_no_yaw[0].confirmed is False  # 1.10 - 0.40 = 0.70 > 0.5
+
+    # Validation checks
+    with pytest.raises(ValueError, match="yaws"):
+        aggregate_by_day([d0, d1], [1.0, 1.2], stat="best2", yaws=[30.0])
+    with pytest.raises(ValueError, match="yaws"):
+        aggregate_by_day([d0], [1.0], stat="best2", yaws=[float("nan")])
+    with pytest.raises(ValueError, match="yaw_window_deg"):
+        aggregate_by_day([d0], [1.0], stat="best2", yaw_window_deg=-1.0)
+    with pytest.raises(ValueError, match="repeatability_tol"):
+        aggregate_by_day([d0], [1.0], stat="best2", repeatability_tol=-0.1)
+
+
+@given(
+    day_shots=st.lists(
+        st.tuples(
+            st.integers(min_value=0, max_value=4),
+            st.floats(min_value=0.0, max_value=4.0, allow_nan=False, allow_infinity=False),
+            st.floats(min_value=20.0, max_value=50.0, allow_nan=False, allow_infinity=False),
+        ),
+        min_size=1,
+        max_size=18,
+    )
+)
+def test_aggregate_by_day_best2_properties(day_shots: list[tuple[int, float, float]]) -> None:
+    """best2 is order/yaw-sign invariant, bounded by [min, max], and unconfirmed on 1-shot days."""
+    ts = [
+        datetime(2026, 12, 8 + day_idx, 10, idx, tzinfo=UTC)
+        for idx, (day_idx, _, _) in enumerate(day_shots)
+    ]
+    scores = [sc for _, sc, _ in day_shots]
+    yaws: list[float | None] = [yw for _, _, yw in day_shots]
+
+    aggs = aggregate_by_day(ts, scores, stat="best2", yaws=yaws)
+    aggs_rev = aggregate_by_day(
+        list(reversed(ts)), list(reversed(scores)), stat="best2", yaws=list(reversed(yaws))
+    )
+    aggs_neg_yaw = aggregate_by_day(
+        ts, scores, stat="best2", yaws=[(-y if y is not None else None) for y in yaws]
+    )
+
+    assert len(aggs) == len(aggs_rev) == len(aggs_neg_yaw)
+    for a, b, c in zip(aggs, aggs_rev, aggs_neg_yaw, strict=True):
+        assert a.day == b.day == c.day
+        assert a.count == b.count == c.count
+        assert math.isclose(a.value, b.value, rel_tol=1e-12, abs_tol=1e-12)
+        assert math.isclose(a.value, c.value, rel_tol=1e-12, abs_tol=1e-12)
+        assert a.confirmed == b.confirmed == c.confirmed
+        assert a.min_value - 1e-12 <= a.value <= a.max_value + 1e-12
+        if a.count == 1:
+            assert a.confirmed is False
+
+    for stat_name in ("mean", "median"):
+        std_aggs = aggregate_by_day(ts, scores, stat=stat_name, yaws=yaws)
+        assert all(a.confirmed for a in std_aggs)
+
+
+def test_best2_timeline_draws_confirmed_solid_and_unconfirmed_hollow(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """best2 draws confirmed days filled, unconfirmed days hollow, and drops unused colorbar."""
+    from matplotlib.collections import PathCollection
+    from matplotlib.figure import Figure
+
+    real_savefig = Figure.savefig
+    top_markers: dict[str, tuple[int, bool]] = {}
+    axes_count = 0
+
+    def _spy_savefig(self: Figure, fname: str | Path) -> None:
+        nonlocal axes_count
+        axes_count = len(self.axes)
+        top_markers.clear()
+        for col in self.axes[0].collections:
+            if isinstance(col, PathCollection):
+                lbl = str(col.get_label())
+                if lbl and not lbl.startswith("_"):
+                    n_pts = int(np.asarray(col.get_offsets()).shape[0])
+                    fc = np.asarray(col.get_facecolor())
+                    is_white = bool(fc.size >= 3 and np.allclose(fc[0, :3], [1.0, 1.0, 1.0]))
+                    top_markers[lbl] = (n_pts, is_white)
+        real_savefig(self, fname)
+
+    monkeypatch.setattr(Figure, "savefig", _spy_savefig)
+
+    def _make(day: int, minute: int, score: float, yaw: float) -> TimeSeriesRecord:
+        rec = _sideways_rec(day, yaw)
+        return TimeSeriesRecord(
+            **{
+                **rec.__dict__,
+                "timestamp": datetime(2026, 12, 8 + day, 10, minute, tzinfo=UTC),
+                "filename": f"d{day}_m{minute}.jpg",
+                "score": score,
+                "score_raw": score,
+            }
+        )
+
+    # Day 0: 1 shot (unconfirmed); Day 1: 2 close shots (confirmed);
+    # Day 2: 2 disagreeing (unconfirmed)
+    recs = [
+        _make(0, 0, 1.2, 32.0),
+        _make(1, 0, 1.1, 31.0),
+        _make(1, 2, 1.3, 33.0),
+        _make(2, 0, 0.0, 31.0),
+        _make(2, 2, 1.4, 32.0),
+    ]
+    out_png = tmp_path / "best2_mixed.png"
+    assert write_timeline_plot(
+        recs,
+        out_png,
+        mode="sideways",
+        trend_model="gp",
+        daily=True,
+        daily_stat="best2",
+        show_pose_panel=True,
+    )
+    assert top_markers["Daily best2"] == (1, False)  # solid blue
+    assert top_markers["Daily best2 (unconfirmed)"] == (2, True)  # hollow white-filled
+    assert axes_count == 3  # top + colorbar + pose panel (raw multi-shot dots use colorbar)
+
+    # All single-shot days with best2: no raw dots use viridis -> colorbar omitted (only 2 axes)
+    single_recs = [_make(0, 0, 1.2, 32.0), _make(1, 0, 1.0, 31.0), _make(2, 0, 0.8, 33.0)]
+    out_single = tmp_path / "best2_single.png"
+    assert write_timeline_plot(
+        single_recs,
+        out_single,
+        mode="sideways",
+        trend_model="gp",
+        daily=True,
+        daily_stat="best2",
+        show_pose_panel=True,
+    )
+    assert "Daily best2" not in top_markers
+    assert top_markers["Daily best2 (unconfirmed)"] == (3, True)
+    assert axes_count == 2  # top + pose panel, no unused colorbar
+
+
+def test_cli_daily_stat_best2_parsing_summary_and_windowing(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """CLI accepts --daily-stat best2, prints confirmation status, and preserves yaws in window."""
+    args = build_parser().parse_args(["--daily-stat", "best2", "--trend-model", "auto"])
+    assert args.daily_stat == "best2"
+
+    def _make(day: int, minute: int, score: float, yaw: float) -> TimeSeriesRecord:
+        rec = _sideways_rec(day, yaw)
+        return TimeSeriesRecord(
+            **{
+                **rec.__dict__,
+                "timestamp": datetime(2026, 12, 8 + day, 10, minute, tzinfo=UTC),
+                "filename": f"d{day}_m{minute}.jpg",
+                "score": score,
+                "score_raw": score,
+            }
+        )
+
+    recs = [
+        _make(0, 0, 1.5, 32.0),
+        _make(1, 0, 1.2, 31.0),
+        _make(1, 2, 1.4, 33.0),
+        # Day 2 has shallow 20 deg shot (0.3) that yaw window must exclude even with trend_window
+        _make(2, 0, 0.3, 20.0),
+        _make(2, 1, 1.0, 32.0),
+        _make(2, 2, 1.2, 33.0),
+        _make(2, 3, 1.8, 34.0),
+    ]
+    analysis, aggs = _compute_records_analysis(
+        recs,
+        trend_model="gp",
+        daily=True,
+        daily_stat="best2",
+        trend_window_days=1.5,
+    )
+    assert analysis is not None
+    assert analysis.n == 2  # days 1 and 2 inside 1.5d window
+    assert len(aggs) == 3
+    assert [a.confirmed for a in aggs] == [False, True, True]
+    assert aggs[2].value == pytest.approx(1.1)
+
+    _print_daily_summary(aggs, "best2")
+    out = capsys.readouterr().out
+    assert "Daily summary (best2):" in out
+    assert "Status" in out
+    assert "confirmed" in out
+    assert "unconfirmed" in out
