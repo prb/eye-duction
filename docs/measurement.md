@@ -1,0 +1,82 @@
+# How we think about measurement
+
+What this tool measures, how far to trust it, and what published work suggests we do next. The reference-set numbers come from one person's photos, so treat them as a worked example, not as norms. This is a home tracking tool, not a medical device.
+
+## Summary
+
+- Published photo methods for abduction measure how far the iris moves away from the **inner** corner of the eye. They then compare the two eyes.
+- Our sideways mode measures the thin strip of white left at the **outer** corner. That strip is only a few pixels wide, so small errors matter a lot.
+- A change between two single sideways shots needs to be about 0.9 points before it is likely to be real. For averages of three shots it is about 0.5.
+- The inner-corner method looks promising on our photos, but the current iris fit and corner landmarks are not good enough for it yet.
+
+## What published work does
+
+**Distance moved, from the inner corner.** Zhou et al. [1] define *absolute abduction* as the distance from the medial (inner) canthus to the nasal limbus (the near edge of the iris) in full abduction, minus the same distance looking straight ahead. The camera was 1 m away at eye level, the head was straight and still, and patients were urged to make their utmost effort. Pixels were converted to millimetres from the corneal diameter (11.83 mm for men, 11.59 mm for women) and the distance between the canthi.
+
+**Comparison with the other eye.** The same paper defines *relative abduction* as the affected eye's absolute abduction divided by the other eye's. Its unaffected eyes averaged about 10 mm with a standard deviation of about 2.4 mm. People differ that much, so a person's own other eye is a better reference than a population average. This assumes the other eye is healthy.
+
+**Reliability.** In a study of 23 people with sixth nerve palsy and 3 controls [2], photographs taken by two examiners agreed closely (intraclass correlation 0.98 for absolute and 0.97 for relative abduction). Both followed the clinical 0 to -5 grade (Spearman -0.96). For comparison, two examiners using a ruler on the limbus test differed by up to 4 mm in 95% of cases [3]. Photographic measurement has also matched clinical grading in Graves' orbitopathy, most strongly for sideways and upward gaze [4].
+
+**What we did not find.** We found no accepted minimum number of pixels for this measurement, and no normal values for how much lateral white a healthy eye shows in full abduction. We could not read the face-photo quality standards (ISO/IEC 29794-5, ICAO) closely enough to quote their limits.
+
+## Our three questions
+
+### How few pixels is too few?
+
+Judge it by how far one pixel moves the result:
+
+| Sideways mode | Photo Booth | iPhone Camera app |
+| --- | --- | --- |
+| Iris radius (median) | 27 px | 41.5 px |
+| Millimetres per pixel | 0.22 | 0.14 |
+| Score change per pixel | 0.25 | 0.16 |
+| Smallest gap accepted (2 px) | 0.51 points | 0.33 points |
+
+A typical sideways gap is about 5 Photo Booth pixels. Movement of about 10 mm from the inner corner would be roughly 45 pixels, so a one-pixel error is about nine times smaller *as a share of the measurement*. Pixels are not the only source of error, though; see below.
+
+### Symmetry or absolute value?
+
+Report both, and lead with the comparison between the eyes once each eye can be measured reliably. Sideways scores are not ready for that: at head turns up to 40°, repeat shots of the left eye vary about twice as much as those of the right (standard deviation 0.67 against 0.32).
+
+### Gaze and pose?
+
+Control them when taking the photo. Keep the head position the same, look as far as possible, and take repeats. A simple correction of sideways scores for head turn did not reduce the scatter in our photos (right eye 0.32 before, 0.37 after).
+
+## When is a change real?
+
+The repeatability coefficient is 2.77 times the standard deviation of repeat measurements on the same person. 95% of differences between two repeats should fall below it [5]. We treat a smaller change as indistinguishable from noise.
+
+For the right eye in sideways mode, at head turns up to 40° (26 shots, 9 days with repeats):
+
+| Comparing | Difference needed |
+| --- | --- |
+| Two single shots | about 0.9 points (0.8 mm) |
+| Two averages of three shots | about 0.5 points (0.4 mm) |
+
+The second row assumes the errors in the three shots are independent. Shots taken seconds apart may share an error, so it is a best case. These figures were calculated with the fix for false zeros in [#49](https://github.com/prb/eye-duction/pull/49).
+
+## First look at the inner-corner method
+
+We tried the published measurement on existing frontal photos, using the current `--mode axial` landmarks:
+
+| | Right eye | Left eye |
+| --- | --- | --- |
+| Looking straight: inner corner to iris edge | 11.3 mm | 9.7 mm |
+| Standard deviation of that distance (13 photos) | 0.86 mm | 0.56 mm |
+| Movement at full abduction | 7.9-8.5 mm (3 photos) | 9.6-11.6 mm (4 photos) |
+
+This is encouraging, but **these are not yet measurements to rely on**:
+
+- **The iris circle is too small in far gaze.** An iris turned away from the camera looks like a narrow ellipse, and the circle fit settles inside it. The iris edge is then placed too far out, which overstates the movement.
+- **The inner-corner marker drifts.** It is usually the unrefined MediaPipe landmark, and in far gaze it can sit visibly away from the true corner.
+- **The baseline is noisy.** In millimetres, its spread is larger than the spread of the sideways gap (about 0.3 mm). The advantage is only that it is a small share of a much larger movement: roughly 6-10%, against about a quarter of a typical gap.
+
+Both landmarks are easy to see by eye in these photos, so the problem is in our detection and looks fixable.
+
+## References
+
+1. Zhou Z, et al. A deep learning-based image analysis for assessing the extent of abduction in abducens nerve palsy patients before and after strabismus surgery. *Adv Ophthalmol Pract Res.* 2024;4(4):202-208. [PMC11526073](https://pmc.ncbi.nlm.nih.gov/articles/PMC11526073/)
+2. Photographic and clinical techniques for outcome assessment in sixth nerve palsy. *Ophthalmology.* 2001. [PubMed 11425691](https://pubmed.ncbi.nlm.nih.gov/11425691/) (abstract only)
+3. Kupersmith MJ, Fazzone HE. Comparing ocular muscle limitation tests for clinical trial use. *Arch Ophthalmol.* 2004;122:347-348. [PubMed 15006847](https://pubmed.ncbi.nlm.nih.gov/15006847/) (abstract only)
+4. Evaluation of ocular versions in Graves' orbitopathy: correlation between the qualitative clinical method and the quantitative photographic method. *J Ophthalmol.* 2020. [PMC7422460](https://pmc.ncbi.nlm.nih.gov/articles/PMC7422460/) (abstract only)
+5. Gerke O, et al. How to assess intra- and inter-observer agreement with quantitative PET using variance component analysis. *BMC Med Imaging.* 2016. [PMC5031256](https://pmc.ncbi.nlm.nih.gov/articles/PMC5031256)
