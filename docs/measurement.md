@@ -13,9 +13,9 @@ What this tool measures, how far to trust it, and what published work suggests w
 
 **Distance moved, from the inner corner.** Zhou et al. [1] define *absolute abduction* as the distance from the medial (inner) canthus to the nasal limbus (the near edge of the iris) in full abduction, minus the same distance looking straight ahead. The camera was 1 m away at eye level, the head was straight and still, and patients were urged to make their utmost effort. Pixels were converted to millimetres from the corneal diameter (11.83 mm for men, 11.59 mm for women) and the distance between the canthi.
 
-**Comparison with the other eye.** The same paper defines *relative abduction* as the affected eye's absolute abduction divided by the other eye's. Its unaffected eyes averaged about 10 mm with a standard deviation of about 2.4 mm. People differ that much, so a person's own other eye is a better reference than a population average. This assumes the other eye is healthy.
+**Comparison with the other eye.** The same paper, citing Holmes et al. [2], defines *relative abduction* as the affected eye's absolute abduction divided by the other eye's. Its unaffected eyes averaged about 10 mm with a standard deviation of about 2.4 mm. People differ that much, so a person's own other eye is a better reference than a population average. This assumes the other eye is healthy.
 
-**Reliability.** In a study of 23 people with sixth nerve palsy and 3 controls [2], photographs taken by two examiners agreed closely (intraclass correlation 0.98 for absolute and 0.97 for relative abduction). Both followed the clinical 0 to -5 grade (Spearman -0.96). For comparison, two examiners using a ruler on the limbus test differed by up to 4 mm in 95% of cases [3]. Photographic measurement has also matched clinical grading in Graves' orbitopathy, most strongly for sideways and upward gaze [4].
+**Reliability.** In a study of 23 people with sixth nerve palsy and 3 controls [2], photographs taken by two examiners agreed closely (intraclass correlation 0.98 for absolute and 0.97 for relative abduction). Both followed the clinical 0 to -5 grade (Spearman -0.96). For comparison, two examiners using a ruler on the limbus test differed by up to 4 mm in 95% of cases [3]. Photographic measurement has also matched clinical grading in Graves' orbitopathy, most strongly for sideways and upward gaze [4]. In 104 healthy adults aged 20 to 40, a photographic limbus test put full abduction at 46.4° on average [6].
 
 **What we did not find.** We found no accepted minimum number of pixels for this measurement, and no normal values for how much lateral white a healthy eye shows in full abduction. We could not read the face-photo quality standards (ISO/IEC 29794-5, ICAO) closely enough to quote their limits.
 
@@ -75,7 +75,7 @@ Both landmarks are easy to see by eye in these photos, so the problem is in our 
 
 ## Roundness, distance and head turn
 
-The eye is a ball, so a photo does not show rotation evenly. We estimated the size of each effect with a simple model: a 12 mm radius globe, an 11.7 mm iris, and an inner corner about 5 mm in front of the globe's centre. These are calculated values, not measurements, and the corner depth is an assumption.
+The eye is a ball, so a photo does not show rotation evenly. We estimated the size of each effect with a simple model: a 12 mm radius globe, an 11.7 mm iris, and an inner corner about 5 mm in front of the globe's centre. These are calculated values, not measurements. The corner depth is an assumption: if the corner is nearer the globe's centre, head turns cause larger errors than shown for 5 mm.
 
 **Roundness favours the inner edge of the iris.** That edge stays near the front of the ball as the eye turns outward, so it moves almost evenly. The outer edge rolls out of sight:
 
@@ -101,7 +101,8 @@ So parallax from camera distance is small and mostly constant. Small head turns 
 ## References
 
 1. Zhou Z, et al. A deep learning-based image analysis for assessing the extent of abduction in abducens nerve palsy patients before and after strabismus surgery. *Adv Ophthalmol Pract Res.* 2024;4(4):202-208. [PMC11526073](https://pmc.ncbi.nlm.nih.gov/articles/PMC11526073/)
-2. Photographic and clinical techniques for outcome assessment in sixth nerve palsy. *Ophthalmology.* 2001. [PubMed 11425691](https://pubmed.ncbi.nlm.nih.gov/11425691/) (abstract only)
+2. Holmes JM, Hohberger GG, Leske DA. Photographic and clinical techniques for outcome assessment in sixth nerve palsy. *Ophthalmology.* 2001;108(7):1300-1307. [PubMed 11425691](https://pubmed.ncbi.nlm.nih.gov/11425691/) (abstract only)
 3. Kupersmith MJ, Fazzone HE. Comparing ocular muscle limitation tests for clinical trial use. *Arch Ophthalmol.* 2004;122:347-348. [PubMed 15006847](https://pubmed.ncbi.nlm.nih.gov/15006847/) (abstract only)
-4. Evaluation of ocular versions in Graves' orbitopathy: correlation between the qualitative clinical method and the quantitative photographic method. *J Ophthalmol.* 2020. [PMC7422460](https://pmc.ncbi.nlm.nih.gov/articles/PMC7422460/) (abstract only)
+4. Leite CA, Pereira TS, Chiang J, Pieroni Gonçalves AC, Monteiro MLR. Evaluation of ocular versions in Graves' orbitopathy: correlation between the qualitative clinical method and the quantitative photographic method. *J Ophthalmol.* 2020;2020:9758153. [PMC7422460](https://pmc.ncbi.nlm.nih.gov/articles/PMC7422460/) (abstract only)
 5. Gerke O, et al. How to assess intra- and inter-observer agreement with quantitative PET using variance component analysis. *BMC Med Imaging.* 2016. [PMC5031256](https://pmc.ncbi.nlm.nih.gov/articles/PMC5031256)
+6. Lim HW, et al. Clinical measurement of the angle of ocular movements in the nine cardinal positions of gaze. *Ophthalmology.* 2014;121(4):870-876. [PubMed 24412281](https://pubmed.ncbi.nlm.nih.gov/24412281/) (abstract only)
