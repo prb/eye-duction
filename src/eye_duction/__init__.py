@@ -62,6 +62,7 @@ from eye_duction.recovery import (
     fit_segmented_recovery,
 )
 from eye_duction.trend import (
+    BEST2_MAX_SHOTS,
     BEST2_REPEATABILITY_TOL,
     BEST2_YAW_WINDOW_DEG,
     ConfidenceBand,
@@ -75,6 +76,7 @@ from eye_duction.trend import (
 )
 
 __all__ = [
+    "BEST2_MAX_SHOTS",
     "BEST2_REPEATABILITY_TOL",
     "BEST2_YAW_WINDOW_DEG",
     "DEFAULT_CLEARANCE_THRESHOLD",

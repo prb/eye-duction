@@ -13,6 +13,7 @@ DailyStat = Literal["mean", "median", "best2"]
 
 BEST2_YAW_WINDOW_DEG = 5.0
 BEST2_REPEATABILITY_TOL = 0.5
+BEST2_MAX_SHOTS = 3
 
 _SECONDS_PER_DAY = 86_400.0
 _MAX_FORECAST_DAYS = (
@@ -434,6 +435,7 @@ def aggregate_by_day(
     yaws: Sequence[float | None] | None = None,
     yaw_window_deg: float = BEST2_YAW_WINDOW_DEG,
     repeatability_tol: float = BEST2_REPEATABILITY_TOL,
+    max_shots: int | None = BEST2_MAX_SHOTS,
     midnight_merge_hours: float = DEFAULT_MIDNIGHT_MERGE_HOURS,
 ) -> list[DailyAggregate]:
     """Group `(timestamps, scores)` by local calendar date (`ts.date()`), sorted chronologically.
@@ -452,14 +454,17 @@ def aggregate_by_day(
     mean epoch timestamp (preserving the sitting's timezone offset) and the requested
     summary statistic (`mean`, `median`, or `best2`), along with min/max and sample SD.
 
-    For `best2`, only shots within `+/-yaw_window_deg` (default `5.0`) of the sitting's
-    median head yaw compete when yaw data are available, and the daily score is the mean of
-    the two lowest eligible shots (or the lone eligible shot). A `best2` day is marked
-    `confirmed=True` only when at least 2 eligible shots are within `yaw_window_deg` of the
-    sitting's median yaw (or any >=2 shots when yaw is unavailable) and the two lowest agree
-    within `repeatability_tol` (default `0.5`). If an even-count sitting splits wider than
-    `2 * yaw_window_deg` with no shots inside the window, it falls back to the sitting's two
-    lowest scores and marks `confirmed=False`.
+    For `best2`, each sitting is first capped to its earliest `max_shots` usable shots by
+    capture time (default `3`; pass `None` for uncapped) so days with many retakes do not
+    drift downward by order-statistic chance. Among those shots, only shots within
+    `+/-yaw_window_deg` (default `5.0`) of their median head yaw compete when yaw data are
+    available, and the daily score is the mean of the two lowest eligible shots (or the lone
+    eligible shot). A `best2` day is marked `confirmed=True` only when at least 2 eligible
+    shots are within `yaw_window_deg` of the median yaw (or any >=2 shots when yaw is
+    unavailable) and the two lowest agree within `repeatability_tol` (default `0.5`). If an
+    even-count sitting splits wider than `2 * yaw_window_deg` with no shots inside the
+    window, it falls back to the sitting's two lowest (capped) scores and marks
+    `confirmed=False`.
     """
     if len(timestamps) != len(scores):
         raise ValueError("timestamps and scores must have equal length")
@@ -471,6 +476,8 @@ def aggregate_by_day(
         raise ValueError("yaw_window_deg must be finite and non-negative")
     if not math.isfinite(repeatability_tol) or repeatability_tol < 0.0:
         raise ValueError("repeatability_tol must be finite and non-negative")
+    if max_shots is not None and max_shots < 2:
+        raise ValueError("max_shots must be >= 2 or None")
     if not math.isfinite(midnight_merge_hours) or midnight_merge_hours < 0.0:
         raise ValueError("midnight_merge_hours must be finite and non-negative")
     if not timestamps:
@@ -518,12 +525,16 @@ def aggregate_by_day(
             elif stat == "median":
                 center = statistics.median(vals)
             else:
-                posed_yaws = [y for _, _, y in day_items if y is not None]
+                # Cap each sitting to its first max_shots usable shots (by capture time) before
+                # the yaw window so high-count sittings do not drift lower by chance (#40).
+                capped = day_items[:max_shots] if max_shots is not None else day_items
+                capped_vals = [v for _, v, _ in capped]
+                posed_yaws = [y for _, _, y in capped if y is not None]
                 if posed_yaws:
                     median_yaw = statistics.median(posed_yaws)
                     in_window = [
                         sc
-                        for _, sc, y in day_items
+                        for _, sc, y in capped
                         if y is not None and abs(y - median_yaw) <= yaw_window_deg + 1e-9
                     ]
                     if len(in_window) >= 2:
@@ -534,13 +545,13 @@ def aggregate_by_day(
                         center = in_window[0]
                         confirmed = False
                     else:
-                        all_sorted = sorted(vals)
-                        center = 0.5 * (all_sorted[0] + all_sorted[1])
+                        capped_sorted = sorted(capped_vals)
+                        center = 0.5 * (capped_sorted[0] + capped_sorted[1])
                         confirmed = False
                 else:
-                    all_sorted = sorted(vals)
-                    center = 0.5 * (all_sorted[0] + all_sorted[1])
-                    confirmed = (all_sorted[1] - all_sorted[0]) <= repeatability_tol + 1e-9
+                    capped_sorted = sorted(capped_vals)
+                    center = 0.5 * (capped_sorted[0] + capped_sorted[1])
+                    confirmed = (capped_sorted[1] - capped_sorted[0]) <= repeatability_tol + 1e-9
 
         aggregates.append(
             DailyAggregate(

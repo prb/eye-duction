@@ -1947,7 +1947,13 @@ def fit_recovery_analysis(
     min_post_peak: int = DEFAULT_MIN_POST_PEAK,
     delta_bic: float = DEFAULT_DELTA_BIC,
 ) -> RecoveryAnalysis | None:
-    """Fit the requested recovery / trend model to chronological `(timestamps, scores)`."""
+    """Fit the requested recovery / trend model to chronological `(timestamps, scores)`.
+
+    Note: ``obs_confirmed`` and ``unconfirmed_noise_scale`` down-weight unconfirmed days in
+    the GP smoother (``model='gp'`` and the GP layer of ``model='auto'``). The BIC-gated
+    segmented recovery fit (phase, turnaround, and clearance projection) currently weights
+    all daily points equally.
+    """
     if model not in ("linear", "auto", "gp", "exp-decay", "hinge-linear"):
         raise ValueError(f"Unsupported trend model: {model!r}")
     if not (0.0 < clearance_threshold < 4.0):

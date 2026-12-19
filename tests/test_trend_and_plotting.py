@@ -1106,7 +1106,7 @@ def test_aggregate_by_day_best2_yaw_window_and_repeatability() -> None:
         0.40,
         1.10,
         1.30,
-        1.90,
+        0.10,
         0.50,
         1.40,
         2.10,
@@ -1145,10 +1145,11 @@ def test_aggregate_by_day_best2_yaw_window_and_repeatability() -> None:
     assert aggs[2].value == pytest.approx(0.60)
     assert aggs[2].confirmed is False
 
-    # Day 3: shallow 20 deg excluded, best 2 of {1.10, 1.30, 1.90} = 1.20
+    # Day 3: 4 shots; first 3 are {0.40@20, 1.10@32, 1.30@33} (median 32 -> 20 excluded),
+    # and the 4th shot (0.10@32) is ignored by the first-3 cap -> best 2 of {1.10, 1.30} = 1.20
     assert aggs[3].value == pytest.approx(1.20)
-    assert aggs[3].min_value == pytest.approx(0.40)
-    assert aggs[3].max_value == pytest.approx(1.90)
+    assert aggs[3].min_value == pytest.approx(0.10)
+    assert aggs[3].max_value == pytest.approx(1.30)
     assert aggs[3].confirmed is True
 
     # Day 4: only the middle-yaw shot sits within +/-5 deg of median 30 deg
@@ -1159,11 +1160,18 @@ def test_aggregate_by_day_best2_yaw_window_and_repeatability() -> None:
     assert aggs[5].value == pytest.approx(0.95)
     assert aggs[5].confirmed is False
 
-    # Without yaws, all shots compete
+    # Without yaws, all (capped first-3) shots compete; 4th shot (0.10) is still excluded
     aggs_no_yaw = aggregate_by_day(ts[5:9], scores[5:9], stat="best2")
     assert len(aggs_no_yaw) == 1
     assert aggs_no_yaw[0].value == pytest.approx(0.75)  # mean(0.40, 1.10)
     assert aggs_no_yaw[0].confirmed is False  # 1.10 - 0.40 = 0.70 > 0.5
+
+    # Uncapped (max_shots=None) includes the 4th shot (0.10)
+    aggs_uncapped = aggregate_by_day(
+        ts[5:9], scores[5:9], stat="best2", yaws=yaws[5:9], max_shots=None
+    )
+    assert aggs_uncapped[0].value == pytest.approx(0.60)  # mean(0.10, 1.10)
+    assert aggs_uncapped[0].confirmed is False
 
     # Validation checks
     with pytest.raises(ValueError, match="yaws"):
@@ -1174,6 +1182,8 @@ def test_aggregate_by_day_best2_yaw_window_and_repeatability() -> None:
         aggregate_by_day([d0], [1.0], stat="best2", yaw_window_deg=-1.0)
     with pytest.raises(ValueError, match="repeatability_tol"):
         aggregate_by_day([d0], [1.0], stat="best2", repeatability_tol=-0.1)
+    with pytest.raises(ValueError, match="max_shots"):
+        aggregate_by_day([d0], [1.0], stat="best2", max_shots=1)
 
 
 @given(
@@ -1348,3 +1358,36 @@ def test_cli_daily_stat_best2_parsing_summary_and_windowing(
     assert "Status" in out
     assert "confirmed" in out
     assert "unconfirmed" in out
+
+
+def test_best2_first_three_cap_guards_against_uneven_shot_count_bias() -> None:
+    """Capping best2 to the first 3 usable shots stops extra late retakes from faking recovery."""
+    rng = np.random.default_rng(20261219)
+    # Constant true score (1.2, SD 0.32) with 3 shots/day early vs 8 shots/day late
+    counts_per_day = [3, 3, 3, 3, 3, 3, 8, 8, 8, 8]
+    capped_drifts: list[float] = []
+    uncapped_drifts: list[float] = []
+
+    for _ in range(150):
+        ts: list[datetime] = []
+        scores: list[float] = []
+        yaws: list[float | None] = []
+        for day_idx, n_shots in enumerate(counts_per_day):
+            for shot in range(n_shots):
+                ts.append(datetime(2026, 12, 8 + day_idx, 10, shot, tzinfo=UTC))
+                scores.append(float(np.clip(rng.normal(1.2, 0.32), 0.0, 4.0)))
+                yaws.append(32.0 + float(rng.uniform(-2.0, 2.0)))
+
+        aggs_cap = aggregate_by_day(ts, scores, stat="best2", yaws=yaws)
+        aggs_uncap = aggregate_by_day(ts, scores, stat="best2", yaws=yaws, max_shots=None)
+        capped_drifts.append(
+            statistics.mean(a.value for a in aggs_cap[6:])
+            - statistics.mean(a.value for a in aggs_cap[:6])
+        )
+        uncapped_drifts.append(
+            statistics.mean(a.value for a in aggs_uncap[6:])
+            - statistics.mean(a.value for a in aggs_uncap[:6])
+        )
+
+    assert abs(statistics.mean(capped_drifts)) < 0.04
+    assert statistics.mean(uncapped_drifts) < -0.22

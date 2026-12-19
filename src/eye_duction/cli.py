@@ -1113,9 +1113,9 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Summary statistic used to aggregate multiple shots taken on the same local "
             "calendar day for trend fitting and plotting: 'mean' (default), 'median', or "
-            "'best2' (mean of the two lowest shots within +/-5 deg of the sitting's median "
-            "yaw, with unconfirmed days down-weighted in GP fits and drawn hollow; cannot "
-            "be combined with --no-daily)"
+            "'best2' (mean of the two lowest of each sitting's first 3 usable shots within "
+            "+/-5 deg of their median yaw, with unconfirmed days down-weighted in GP fits "
+            "and drawn hollow; cannot be combined with --no-daily)"
         ),
     )
     parser.add_argument(
