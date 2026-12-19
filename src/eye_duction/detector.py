@@ -492,6 +492,81 @@ def _refine_fissure_and_canthi(
     return final_lat, final_med, lat_ok, med_ok, fissure_mask, lateral_sclera_area_ratio
 
 
+# Inner-corner search (#52). Distances are fractions of the MediaPipe eye width.
+_CANTHUS_PX_PER_EYE_WIDTH = 160
+_CANTHUS_WEDGE_LENGTH = 0.06
+_CANTHUS_WEDGE_HALF_ANGLE_DEG = 16.0
+_CANTHUS_WEDGE_TILTS_DEG = (0.0, 10.0, 20.0, 30.0)
+# The strongest wedge can sit inside the red tissue, short of the corner, so take the one
+# nearest the nose among those at least this share as strong.
+_CANTHUS_KEEP_SHARE = 0.55
+_CANTHUS_MIN_CONTRAST = 0.08
+
+
+def _canthus_wedge_kernels(
+    tilt_deg: float,
+) -> tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.float32]]:
+    """Averaging kernels for the wedge, the skin above and below it, and the skin nasal to it."""
+    length = _CANTHUS_WEDGE_LENGTH * _CANTHUS_PX_PER_EYE_WIDTH
+    half = math.ceil(length) + 1
+    yy, xx = np.mgrid[-half : half + 1, -half : half + 1].astype(np.float32)
+    dist = np.hypot(xx, yy)
+    # 0 degrees points at the iris (image left for a right eye); positive is up.
+    angle = np.degrees(np.arctan2(-yy, -xx))
+    rel = np.abs((angle - tilt_deg + 180.0) % 360.0 - 180.0)
+    inside = (rel <= _CANTHUS_WEDGE_HALF_ANGLE_DEG) & (dist <= length) & (dist >= 0.5)
+    outside = (rel >= _CANTHUS_WEDGE_HALF_ANGLE_DEG + 12.0) & (dist <= length) & (dist >= 1.5)
+    masks = (inside, outside & (rel < 100.0), outside & (rel >= 100.0))
+    wedge, flanks, nasal = (_as_f32(m.astype(np.float32) / np.count_nonzero(m)) for m in masks)
+    return wedge, flanks, nasal
+
+
+def _find_medial_canthus(
+    rgb: NDArray[np.uint8], mp_lat: Point2D, mp_med: Point2D
+) -> Point2D | None:
+    """Locate the inner corner of a right eye as the tip of a red wedge surrounded by skin.
+
+    Redness is ``log(G / R)``, which mostly cancels shading. Returns ``None`` when no wedge
+    stands out near the MediaPipe landmark.
+    """
+    eye_width = math.hypot(mp_med.x - mp_lat.x, mp_med.y - mp_lat.y)
+    if eye_width < 8.0:
+        return None
+    h, w = rgb.shape[:2]
+    x0, x1 = max(0, int(mp_med.x - 0.6 * eye_width)), min(w, int(mp_med.x + 0.35 * eye_width))
+    y0, y1 = max(0, int(mp_med.y - 0.45 * eye_width)), min(h, int(mp_med.y + 0.45 * eye_width))
+    if x1 - x0 < 4 or y1 - y0 < 4:
+        return None
+
+    n = _CANTHUS_PX_PER_EYE_WIDTH
+    scale = n / eye_width
+    interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC
+    roi = cv2.resize(rgb[y0:y1, x0:x1], None, fx=scale, fy=scale, interpolation=interp)
+    roi_f = roi.astype(np.float32) + 4.0
+    redness = cv2.GaussianBlur(np.log(roi_f[:, :, 1] / roi_f[:, :, 0]), (0, 0), 1.2)
+
+    contrast = np.full(redness.shape, -np.inf, dtype=np.float32)
+    for tilt in _CANTHUS_WEDGE_TILTS_DEG:
+        wedge, flanks, nasal = (
+            cv2.filter2D(redness, -1, k, borderType=cv2.BORDER_REPLICATE)
+            for k in _canthus_wedge_kernels(tilt)
+        )
+        contrast = np.maximum(contrast, np.minimum(flanks, nasal) - wedge)
+
+    mx, my = (mp_med.x - x0) * scale, (mp_med.y - y0) * scale
+    top, left = max(0, int(my - 0.13 * n)), max(0, int(mx - 0.10 * n))
+    window = _as_f32(contrast[top : int(my + 0.08 * n), left : int(mx + 0.17 * n)])
+    if window.size == 0:
+        return None
+    best = float(window.max())
+    if best < _CANTHUS_MIN_CONTRAST:
+        return None
+    is_peak = window >= cv2.dilate(window, np.ones((5, 5), np.uint8))
+    ys, xs = np.nonzero(is_peak & (window >= _CANTHUS_KEEP_SHARE * best))
+    k = int(np.argmax(xs))
+    return Point2D(x0 + (left + float(xs[k])) / scale, y0 + (top + float(ys[k])) / scale)
+
+
 def _oblique_iris_radius_bounds(
     pupil_r: float,
     mp_eye_width: float,

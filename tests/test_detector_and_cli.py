@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import cv2
 import numpy as np
 import pytest
 from hypothesis import given
@@ -22,6 +23,7 @@ from eye_duction.detector import (
     MeasuredEye,
     PoseSkippedError,
     RightEyeDetector,
+    _find_medial_canthus,
     calibrate_from_references,
     load_image_rgb,
     render_debug_overlay,
@@ -1468,3 +1470,40 @@ def test_sideways_axis_fan_rejects_narrow_angle_artifact_and_prefers_zero_on_tie
             iris_radius=iris_r,
             axis_fan_deg=(),
         )
+
+
+def _inner_corner_scene(scale: int = 1, *, has_wedge: bool = True) -> np.ndarray:
+    """Right-eye inner corner: a red wedge with a shiny spot, its tip at (200, 100) * scale."""
+    s = scale
+    rgb = np.full((200 * s, 300 * s, 3), (205, 150, 130), dtype=np.uint8)
+    if has_wedge:
+        pts = np.array([[200, 100], [80, 40], [80, 112]], dtype=np.int32) * s
+        cv2.fillPoly(rgb, [pts], (150, 60, 55))
+        cv2.circle(rgb, (170 * s, 96 * s), 3 * s, (250, 240, 240), -1)
+    # Shading across the nose must not move the corner.
+    shade = np.linspace(1.0, 0.6, rgb.shape[1], dtype=np.float32)[None, :, None]
+    shaded: np.ndarray = np.clip(rgb.astype(np.float32) * shade, 0, 255).astype(np.uint8)
+    return shaded
+
+
+@pytest.mark.parametrize("scale", [1, 2, 3])
+def test_medial_canthus_found_from_inexact_landmarks(scale: int) -> None:
+    scene = _inner_corner_scene(scale)
+    lat = Point2D(40.0 * scale, 100.0 * scale)
+    xs = []
+    for dx, dy in ((-12.0, 6.0), (0.0, 0.0), (8.0, -4.0)):
+        med = Point2D((200.0 + dx) * scale, (100.0 + dy) * scale)
+        found = _find_medial_canthus(scene, lat, med)
+        assert found is not None
+        assert found.x / scale == pytest.approx(200.0, abs=0.04 * 160.0)
+        assert found.y / scale == pytest.approx(100.0, abs=0.04 * 160.0)
+        xs.append(found.x / scale)
+    # The answer must come from the image, not from where the search started.
+    assert max(xs) - min(xs) <= 3.0
+
+
+def test_medial_canthus_is_none_without_a_wedge() -> None:
+    scene = _inner_corner_scene(has_wedge=False)
+    assert _find_medial_canthus(scene, Point2D(40.0, 100.0), Point2D(200.0, 100.0)) is None
+    tiny = Point2D(199.0, 100.0)
+    assert _find_medial_canthus(scene, tiny, Point2D(200.0, 100.0)) is None
