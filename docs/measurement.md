@@ -6,6 +6,7 @@ What this tool measures, how far to trust it, and what published work suggests w
 
 - Published photo methods for abduction measure how far the iris moves away from the **inner** corner of the eye. They then compare the two eyes.
 - Our sideways mode measures the thin strip of white left at the **outer** corner. That strip is only a few pixels wide, so small errors matter a lot.
+- A mild weakness is close to the limit of what either method can track. Repeat shots need to agree within about 3-5%.
 - A change between two single sideways shots needs to be about 0.9 points before it is likely to be real. For averages of three shots it is about 0.5.
 - The inner-corner method looks promising on our photos, but the current inner-corner landmark is not good enough for it yet.
 
@@ -16,6 +17,8 @@ What this tool measures, how far to trust it, and what published work suggests w
 **Comparison with the other eye.** The same paper, citing Holmes et al. [2], defines *relative abduction* as the affected eye's absolute abduction divided by the other eye's. Its unaffected eyes averaged about 10 mm with a standard deviation of about 2.4 mm. People differ that much, so a person's own other eye is a better reference than a population average. This assumes the other eye is healthy.
 
 **Reliability.** In a study of 23 people with sixth nerve palsy and 3 controls [2], photographs taken by two examiners agreed closely (intraclass correlation 0.98 for absolute and 0.97 for relative abduction). Both followed the clinical 0 to -5 grade (Spearman -0.96). For comparison, two examiners using a ruler on the limbus test differed by up to 4 mm in 95% of cases [3]. Photographic measurement has also matched clinical grading in Graves' orbitopathy, most strongly for sideways and upward gaze [4]. In 104 healthy adults aged 20 to 40, a photographic limbus test put full abduction at 46.4° on average [6].
+
+Those agreement scores are flattering for tracking one person. They rise when the people studied range from mild to severe, even if small differences can't be told apart. To judge a change in one person, use the repeatability figures [below](#when-is-a-change-real) instead.
 
 **What we did not find.** We found no accepted minimum number of pixels for this measurement, and no normal values for how much lateral white a healthy eye shows in full abduction. We could not read the face-photo quality standards (ISO/IEC 29794-5, ICAO) closely enough to quote their limits.
 
@@ -36,7 +39,9 @@ A typical sideways gap is about 5 Photo Booth pixels. Movement of about 10 mm fr
 
 ### Symmetry or absolute value?
 
-Report both, and lead with the comparison between the eyes once each eye can be measured reliably. Sideways scores are not ready for that: at head turns up to 40°, repeat shots of the left eye vary about twice as much as those of the right (standard deviation 0.67 against 0.32).
+Report both, and lead with the comparison between the eyes once each eye can be measured reliably. Sideways scores are not ready for that: at head turns up to 40°, repeat shots of the left eye vary about twice as much as those of the right (standard deviation 0.67 against 0.32). The inner-corner method hasn't been tested for this yet.
+
+Comparing the eyes also doesn't cancel everything. Each eye's outward gaze is a separate photo, so effort and head position can differ. Alternating right and left, with rests, spreads tiredness across both.
 
 ### Gaze and pose?
 
@@ -54,6 +59,26 @@ For the right eye in sideways mode, at head turns up to 40° (26 shots, 9 days w
 | Two averages of three shots | about 0.5 points (0.4 mm) |
 
 The second row assumes the errors in the three shots are independent. Shots taken seconds apart may share an error, so it is a best case. These figures were calculated with the fix for false zeros in [#49](https://github.com/prb/eye-duction/pull/49).
+
+## How small a weakness can we see?
+
+A mild weakness leaves little to measure. Losing about 12% of full abduction (roughly half a step on a 0 to -4 clinical scale, if each step is about a quarter of the range) would be about 6°. Our globe model puts that at:
+
+- about 1.1-1.2 mm of movement at the inner corner
+- about 0.9 mm of sideways gap, with the head turned 30°
+
+Averages of three sideways shots need to differ by about 0.4 mm. At best, that separates "mildly weak" from "fully recovered", with hardly any steps between.
+
+For the inner-corner method, what matters is how closely repeat shots agree. With three shots in each direction:
+
+| Spread between repeat shots (standard deviation) | Smallest real change in one eye as a percentage of the other |
+| --- | --- |
+| 13% | 28 points |
+| 8% | 18 points |
+| 5% | 11 points |
+| 3% | 7 points |
+
+The first three shots measured this way spread by 13%, with head turns from -14° to 10°. **The target is 3-5%.** Keeping the head still is probably the biggest gain, followed by more shots: six in each direction lowers these figures by about 30%. The table ignores error in the straight-ahead shots, so it is a best case.
 
 ## First look at the inner-corner method
 

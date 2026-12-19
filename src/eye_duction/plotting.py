@@ -227,6 +227,9 @@ def format_recovery_summary(
     return f"{phase_str} (n={analysis.n})  |  Projected {target_lbl}: N/A"
 
 
+NOT_MEDICAL_NOTE = "Personal tracking from photos. Not a medical device; not for diagnosis."
+
+
 def plot_timeline(
     timestamps: Sequence[datetime],
     scores: Sequence[float],
@@ -1202,7 +1205,9 @@ def plot_timeline(
         ax.set_xticks(date_ticks)
         ax.xaxis.set_major_formatter(FuncFormatter(_tick_label))
         ax.set_xlabel("Date")
-        fig.tight_layout()
+        fig.tight_layout(rect=(0.0, 0.025, 1.0, 1.0))
+
+    fig.text(0.99, 0.008, NOT_MEDICAL_NOTE, ha="right", va="bottom", fontsize=6.5, color="#555555")
 
     plot_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(plot_path)
