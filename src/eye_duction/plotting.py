@@ -244,6 +244,7 @@ def plot_timeline(
     clearance_threshold: float = DEFAULT_CLEARANCE_THRESHOLD,
     obs_counts: Sequence[int] | None = None,
     obs_std_devs: Sequence[float | None] | None = None,
+    obs_confirmed: Sequence[bool] | None = None,
     title: str = "Right Eye Duction Score Time Series",
     raw_points: Sequence[tuple[datetime, float]] | None = None,
     spread_bars: Sequence[tuple[float, float]] | None = None,
@@ -276,6 +277,8 @@ def plot_timeline(
         raise ValueError("obs_counts must have the same length as timestamps")
     if obs_std_devs is not None and len(obs_std_devs) != len(timestamps):
         raise ValueError("obs_std_devs must have the same length as timestamps")
+    if obs_confirmed is not None and len(obs_confirmed) != len(timestamps):
+        raise ValueError("obs_confirmed must have the same length as timestamps")
     if forecast_days < 0.0:
         raise ValueError("forecast_days must be non-negative")
     if not timestamps:
@@ -302,6 +305,9 @@ def plot_timeline(
     )
     ordered_counts = [int(obs_counts[i]) for i in indices] if obs_counts is not None else None
     ordered_sds = [obs_std_devs[i] for i in indices] if obs_std_devs is not None else None
+    ordered_confirmed = (
+        [bool(obs_confirmed[i]) for i in indices] if obs_confirmed is not None else None
+    )
 
     plot_origin = ordered_ts[0]
     origin_sec = plot_origin.timestamp()
@@ -323,6 +329,7 @@ def plot_timeline(
                     clearance_threshold=clearance_threshold,
                     obs_counts=ordered_counts,
                     obs_std_devs=ordered_sds,
+                    obs_confirmed=ordered_confirmed,
                     trend_window_days=trend_window_days,
                 )
             if analysis is not None:
@@ -343,7 +350,8 @@ def plot_timeline(
         if (has_pose_panel and pose_points is not None)
         else []
     )
-    use_yaw_colorbar = bool(accepted_pose)
+    has_unconfirmed = ordered_confirmed is not None and not all(ordered_confirmed)
+    use_yaw_colorbar = bool(accepted_pose) and (bool(raw_points) or not has_unconfirmed)
     yaw_norm: Normalize | None = None
     if use_yaw_colorbar:
         acc_yaws = [p.yaw_deg for p in accepted_pose]
@@ -888,6 +896,33 @@ def plot_timeline(
                 linewidths=0.8,
                 s=46,
                 label=f"{point_label} (no pose)" if prim_posed_x else point_label,
+                zorder=6,
+            )
+    elif has_unconfirmed and ordered_confirmed is not None:
+        conf_x = [x for x, ok in zip(obs_days, ordered_confirmed, strict=True) if ok]
+        conf_y = [y for y, ok in zip(ordered_scores, ordered_confirmed, strict=True) if ok]
+        unconf_x = [x for x, ok in zip(obs_days, ordered_confirmed, strict=True) if not ok]
+        unconf_y = [y for y, ok in zip(ordered_scores, ordered_confirmed, strict=True) if not ok]
+        if conf_x:
+            ax.scatter(
+                conf_x,
+                conf_y,
+                color="#0d47a1",
+                edgecolors="white",
+                linewidths=0.8,
+                s=46,
+                label=point_label,
+                zorder=6,
+            )
+        if unconf_x:
+            ax.scatter(
+                unconf_x,
+                unconf_y,
+                facecolors="white",
+                edgecolors="#0d47a1",
+                linewidths=1.6,
+                s=46,
+                label=f"{point_label} (unconfirmed)",
                 zorder=6,
             )
     else:

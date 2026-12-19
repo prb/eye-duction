@@ -34,6 +34,7 @@ DEFAULT_FLOOR_CI_QUANTILE = 0.16
 DEFAULT_MIN_STABLE_POST_PEAK_DAYS = 5
 DEFAULT_MAX_EXTRAPOLATION_RATIO = 2.0
 DEFAULT_GP_PRIOR_SMOOTH_DAYS = 0.5
+DEFAULT_UNCONFIRMED_NOISE_SCALE = 2.0
 
 _SECONDS_PER_DAY = 86_400.0
 _MAX_FORECAST_DAYS = 36_500.0
@@ -473,6 +474,7 @@ def _prepare_series(
     *,
     obs_counts: Sequence[int] | None = None,
     obs_std_devs: Sequence[float | None] | None = None,
+    obs_confirmed: Sequence[bool] | None = None,
     trend_window_days: float | None = None,
 ) -> (
     tuple[
@@ -482,6 +484,7 @@ def _prepare_series(
         NDArray[np.float64],
         list[int] | None,
         list[float | None] | None,
+        list[bool] | None,
     ]
     | None
 ):
@@ -491,6 +494,8 @@ def _prepare_series(
         raise ValueError("obs_counts must have the same length as timestamps")
     if obs_std_devs is not None and len(obs_std_devs) != len(timestamps):
         raise ValueError("obs_std_devs must have the same length as timestamps")
+    if obs_confirmed is not None and len(obs_confirmed) != len(timestamps):
+        raise ValueError("obs_confirmed must have the same length as timestamps")
     if trend_window_days is not None and trend_window_days <= 0.0:
         raise ValueError("trend_window_days must be positive")
     if len(timestamps) < 2:
@@ -520,7 +525,8 @@ def _prepare_series(
 
     counts_out = [int(obs_counts[i]) for i in indices] if obs_counts is not None else None
     sds_out = [obs_std_devs[i] for i in indices] if obs_std_devs is not None else None
-    return origin, ordered_ts, xs, ys, counts_out, sds_out
+    confirmed_out = [bool(obs_confirmed[i]) for i in indices] if obs_confirmed is not None else None
+    return origin, ordered_ts, xs, ys, counts_out, sds_out, confirmed_out
 
 
 def _pooled_within_day_variance(
@@ -554,6 +560,7 @@ def _gp_log_posterior(
     dist_mat: NDArray[np.float64],
     centered_y: NDArray[np.float64],
     within_var_diag: NDArray[np.float64],
+    noise_var_mult: NDArray[np.float64],
     log_ell: float,
     log_sf: float,
     log_sn: float,
@@ -567,7 +574,7 @@ def _gp_log_posterior(
     sn = math.exp(log_sn)
     n = len(centered_y)
     k_mat = _matern32_matrix(dist_mat, ell, sf)
-    k_mat[np.diag_indices(n)] += (sn * sn) + within_var_diag + 1e-8
+    k_mat[np.diag_indices(n)] += ((sn * sn) + within_var_diag) * noise_var_mult + 1e-8
     try:
         chol = np.linalg.cholesky(k_mat)
     except np.linalg.LinAlgError:
@@ -591,6 +598,8 @@ def fit_gp_trend(
     *,
     obs_counts: Sequence[int] | None = None,
     obs_std_devs: Sequence[float | None] | None = None,
+    obs_confirmed: Sequence[bool] | None = None,
+    unconfirmed_noise_scale: float = DEFAULT_UNCONFIRMED_NOISE_SCALE,
     trend_window_days: float | None = None,
     prior_mean: SegmentedRecoveryFit | None = None,
     prior_smooth_days: float = DEFAULT_GP_PRIOR_SMOOTH_DAYS,
@@ -600,19 +609,26 @@ def fit_gp_trend(
     When ``prior_mean`` is a hinged recovery fit and ``prior_smooth_days > 0``, the prior
     mean is rounded across the turnaround knot with a C-infinity softplus hinge of width
     ``prior_smooth_days`` so the posterior curve and CI bands stay smooth over the crest.
+
+    When ``obs_confirmed`` is provided, observations marked ``False`` receive
+    ``unconfirmed_noise_scale`` times larger observation noise std (variance scaled by
+    ``unconfirmed_noise_scale ** 2``), down-weighting unconfirmed days without dropping them.
     """
     if not math.isfinite(prior_smooth_days) or prior_smooth_days < 0.0:
         raise ValueError("prior_smooth_days must be finite and non-negative")
+    if not math.isfinite(unconfirmed_noise_scale) or unconfirmed_noise_scale < 1.0:
+        raise ValueError("unconfirmed_noise_scale must be finite and >= 1.0")
     prepared = _prepare_series(
         timestamps,
         scores,
         obs_counts=obs_counts,
         obs_std_devs=obs_std_devs,
+        obs_confirmed=obs_confirmed,
         trend_window_days=trend_window_days,
     )
     if prepared is None:
         return None
-    origin, _ordered_ts, xs, ys, counts_sorted, sds_sorted = prepared
+    origin, _ordered_ts, xs, ys, counts_sorted, sds_sorted, confirmed_sorted = prepared
     n = len(xs)
     mean_y = float(np.mean(ys))
     if prior_mean is not None:
@@ -635,6 +651,15 @@ def fit_gp_trend(
         within_var_diag = np.zeros(n, dtype=np.float64)
         sn_min = 0.08
         prior_sn = 0.20
+
+    if confirmed_sorted is not None:
+        unconf_var_mult = unconfirmed_noise_scale * unconfirmed_noise_scale
+        noise_var_mult = np.asarray(
+            [1.0 if ok else unconf_var_mult for ok in confirmed_sorted],
+            dtype=np.float64,
+        )
+    else:
+        noise_var_mult = np.ones(n, dtype=np.float64)
 
     ell_min = 3.0
     ell_max = max(30.0, 3.0 * span)
@@ -669,6 +694,7 @@ def fit_gp_trend(
                     dist_mat,
                     centered_y,
                     within_var_diag,
+                    noise_var_mult,
                     float(le),
                     float(lsf),
                     float(lsn),
@@ -697,6 +723,7 @@ def fit_gp_trend(
                     dist_mat,
                     centered_y,
                     within_var_diag,
+                    noise_var_mult,
                     cand[0],
                     cand[1],
                     cand[2],
@@ -718,7 +745,7 @@ def fit_gp_trend(
     sn = math.exp(best_params[2])
 
     k_mat = _matern32_matrix(dist_mat, ell, sf)
-    k_mat[np.diag_indices(n)] += (sn * sn) + within_var_diag + 1e-8
+    k_mat[np.diag_indices(n)] += ((sn * sn) + within_var_diag) * noise_var_mult + 1e-8
     chol = np.linalg.cholesky(k_mat)
     alpha = np.linalg.solve(chol.T, np.linalg.solve(chol, centered_y))
 
@@ -1796,7 +1823,7 @@ def fit_segmented_recovery(
     prepared = _prepare_series(timestamps, scores, trend_window_days=trend_window_days)
     if prepared is None:
         return "insufficient_data", None, {}
-    origin, ordered_ts, xs, ys, _, _ = prepared
+    origin, ordered_ts, xs, ys, _, _, _ = prepared
     n = len(xs)
 
     phase, winner, bic_scores, rss_plateau, best_null_bic = _select_recovery_candidate(
@@ -1914,11 +1941,19 @@ def fit_recovery_analysis(
     clearance_threshold: float = DEFAULT_CLEARANCE_THRESHOLD,
     obs_counts: Sequence[int] | None = None,
     obs_std_devs: Sequence[float | None] | None = None,
+    obs_confirmed: Sequence[bool] | None = None,
+    unconfirmed_noise_scale: float = DEFAULT_UNCONFIRMED_NOISE_SCALE,
     trend_window_days: float | None = None,
     min_post_peak: int = DEFAULT_MIN_POST_PEAK,
     delta_bic: float = DEFAULT_DELTA_BIC,
 ) -> RecoveryAnalysis | None:
-    """Fit the requested recovery / trend model to chronological `(timestamps, scores)`."""
+    """Fit the requested recovery / trend model to chronological `(timestamps, scores)`.
+
+    Note: ``obs_confirmed`` and ``unconfirmed_noise_scale`` down-weight unconfirmed days in
+    the GP smoother (``model='gp'`` and the GP layer of ``model='auto'``). The BIC-gated
+    segmented recovery fit (phase, turnaround, and clearance projection) currently weights
+    all daily points equally.
+    """
     if model not in ("linear", "auto", "gp", "exp-decay", "hinge-linear"):
         raise ValueError(f"Unsupported trend model: {model!r}")
     if not (0.0 < clearance_threshold < 4.0):
@@ -1929,11 +1964,12 @@ def fit_recovery_analysis(
         scores,
         obs_counts=obs_counts,
         obs_std_devs=obs_std_devs,
+        obs_confirmed=obs_confirmed,
         trend_window_days=trend_window_days,
     )
     if prepared is None:
         return None
-    origin, _ordered_ts, xs, _ys, _, _ = prepared
+    origin, _ordered_ts, xs, _ys, _, _, _ = prepared
     n = len(xs)
 
     linear_fit = fit_linear_trend(timestamps, scores, trend_window_days=trend_window_days)
@@ -1961,6 +1997,8 @@ def fit_recovery_analysis(
             scores,
             obs_counts=obs_counts,
             obs_std_devs=obs_std_devs,
+            obs_confirmed=obs_confirmed,
+            unconfirmed_noise_scale=unconfirmed_noise_scale,
             trend_window_days=trend_window_days,
         )
         phase_gp, _, bic_scores = fit_segmented_recovery(
@@ -2001,6 +2039,8 @@ def fit_recovery_analysis(
             scores,
             obs_counts=obs_counts,
             obs_std_devs=obs_std_devs,
+            obs_confirmed=obs_confirmed,
+            unconfirmed_noise_scale=unconfirmed_noise_scale,
             trend_window_days=trend_window_days,
             prior_mean=rec_fit,
         )

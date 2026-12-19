@@ -643,6 +643,7 @@ def write_timeline_plot(
 
     raw_times = [r.timestamp for r in valid]
     raw_scores = [r.score for r in valid if r.score is not None]
+    raw_yaws = [r.head_yaw_deg for r in valid]
     eye_title = "Left Eye" if eye == "left" else "Right Eye"
     title = (
         f"{eye_title} Lateral Conjunctiva Duction Time Series"
@@ -654,17 +655,21 @@ def write_timeline_plot(
     spread_bars: list[tuple[float, float]] | None = None
     obs_counts: list[int] | None = None
     obs_std_devs: list[float | None] | None = None
+    obs_confirmed: list[bool] | None = None
     point_label = "Measurements"
     resolved_trend = precomputed_trend
     resolved_analysis = precomputed_analysis
     no_trend_subtitle: str | None = None
 
     if daily:
-        aggs = aggregate_by_day(raw_times, raw_scores, stat=daily_stat)
+        aggs = aggregate_by_day(raw_times, raw_scores, stat=daily_stat, yaws=raw_yaws)
         plot_times = [a.timestamp for a in aggs]
         plot_scores = [a.value for a in aggs]
         obs_counts = [a.count for a in aggs]
         obs_std_devs = [a.std_dev for a in aggs]
+        if daily_stat == "best2":
+            obs_confirmed = [a.confirmed for a in aggs]
+            point_label = f"Daily {daily_stat}"
         if any(a.count > 1 for a in aggs):
             raw_points = list(zip(raw_times, raw_scores, strict=True))
             spread_bars = [(a.min_value, a.max_value) for a in aggs]
@@ -758,6 +763,7 @@ def write_timeline_plot(
         clearance_threshold=clearance_threshold,
         obs_counts=obs_counts,
         obs_std_devs=obs_std_devs,
+        obs_confirmed=obs_confirmed,
         title=title,
         raw_points=raw_points,
         spread_bars=spread_bars,
@@ -776,21 +782,26 @@ def _filter_raw_trend_window(
     times: Sequence[datetime],
     scores: Sequence[float],
     trend_window_days: float,
-) -> tuple[list[datetime], list[float]]:
-    """Restrict raw `(times, scores)` to shots within `trend_window_days` of the latest shot."""
+    yaws: Sequence[float | None] | None = None,
+) -> tuple[list[datetime], list[float], list[float | None] | None]:
+    """Restrict raw `(times, scores[, yaws])` to shots within `trend_window_days` of latest."""
     if trend_window_days <= 0.0:
         raise ValueError("trend_window_days must be positive")
     if not times:
-        return [], []
+        return [], [], ([] if yaws is not None else None)
     latest_ts = max(t.timestamp() for t in times)
     cutoff = latest_ts - trend_window_days * 86_400.0
     kept_t: list[datetime] = []
     kept_s: list[float] = []
-    for t, s in zip(times, scores, strict=True):
+    kept_y: list[float | None] | None = [] if yaws is not None else None
+    yaw_iter: Sequence[float | None] = yaws if yaws is not None else (None,) * len(times)
+    for t, s, y in zip(times, scores, yaw_iter, strict=True):
         if t.timestamp() >= cutoff - 1e-6:
             kept_t.append(t)
             kept_s.append(s)
-    return kept_t, kept_s
+            if kept_y is not None:
+                kept_y.append(y)
+    return kept_t, kept_s, kept_y
 
 
 def _compute_records_analysis(
@@ -807,11 +818,14 @@ def _compute_records_analysis(
         return None, []
     times = [r.timestamp for r in valid]
     scores = [r.score for r in valid if r.score is not None]
+    yaws = [r.head_yaw_deg for r in valid]
     if daily:
-        aggs = aggregate_by_day(times, scores, stat=daily_stat)
+        aggs = aggregate_by_day(times, scores, stat=daily_stat, yaws=yaws)
         if trend_window_days is not None:
-            win_times, win_scores = _filter_raw_trend_window(times, scores, trend_window_days)
-            fit_aggs = aggregate_by_day(win_times, win_scores, stat=daily_stat)
+            win_times, win_scores, win_yaws = _filter_raw_trend_window(
+                times, scores, trend_window_days, yaws=yaws
+            )
+            fit_aggs = aggregate_by_day(win_times, win_scores, stat=daily_stat, yaws=win_yaws)
         else:
             fit_aggs = aggs
         if len(fit_aggs) < 2:
@@ -823,6 +837,7 @@ def _compute_records_analysis(
             clearance_threshold=clearance_threshold,
             obs_counts=[a.count for a in fit_aggs],
             obs_std_devs=[a.std_dev for a in fit_aggs],
+            obs_confirmed=[a.confirmed for a in fit_aggs] if daily_stat == "best2" else None,
         )
         return analysis, aggs
     if len(valid) < 2:
@@ -849,11 +864,14 @@ def _compute_records_trend(
         return None, []
     times = [r.timestamp for r in valid]
     scores = [r.score for r in valid if r.score is not None]
+    yaws = [r.head_yaw_deg for r in valid]
     if daily:
-        aggs = aggregate_by_day(times, scores, stat=daily_stat)
+        aggs = aggregate_by_day(times, scores, stat=daily_stat, yaws=yaws)
         if trend_window_days is not None:
-            win_times, win_scores = _filter_raw_trend_window(times, scores, trend_window_days)
-            fit_aggs = aggregate_by_day(win_times, win_scores, stat=daily_stat)
+            win_times, win_scores, win_yaws = _filter_raw_trend_window(
+                times, scores, trend_window_days, yaws=yaws
+            )
+            fit_aggs = aggregate_by_day(win_times, win_scores, stat=daily_stat, yaws=win_yaws)
         else:
             fit_aggs = aggs
         if len(fit_aggs) < 2:
@@ -869,10 +887,15 @@ def _compute_records_trend(
 
 
 def _print_daily_summary(aggregates: Sequence[DailyAggregate], stat: DailyStat) -> None:
-    if not any(a.count > 1 for a in aggregates):
+    if not aggregates:
+        return
+    if stat != "best2" and not any(a.count > 1 for a in aggregates):
         return
     print(f"\nDaily summary ({stat}):")
-    header = f"{'Date':<12} {'N':>3} {'Score':>7} {'Range':>12} {'SD':>7}"
+    if stat == "best2":
+        header = f"{'Date':<12} {'N':>3} {'Score':>7} {'Range':>12} {'SD':>7}  {'Status':<11}"
+    else:
+        header = f"{'Date':<12} {'N':>3} {'Score':>7} {'Range':>12} {'SD':>7}"
     print(header)
     print("-" * len(header))
     for agg in aggregates:
@@ -880,7 +903,17 @@ def _print_daily_summary(aggregates: Sequence[DailyAggregate], stat: DailyStat) 
             f"{agg.min_value:.2f}-{agg.max_value:.2f}" if agg.count > 1 else f"{agg.value:.2f}"
         )
         sd_s = f"{agg.std_dev:.2f}" if agg.std_dev is not None else "-"
-        print(f"{agg.day.isoformat():<12} {agg.count:>3} {agg.value:>7.2f} {range_s:>12} {sd_s:>7}")
+        if stat == "best2":
+            status_s = "confirmed" if agg.confirmed else "unconfirmed"
+            print(
+                f"{agg.day.isoformat():<12} {agg.count:>3} {agg.value:>7.2f} "
+                f"{range_s:>12} {sd_s:>7}  {status_s:<11}"
+            )
+        else:
+            print(
+                f"{agg.day.isoformat():<12} {agg.count:>3} {agg.value:>7.2f} "
+                f"{range_s:>12} {sd_s:>7}"
+            )
 
 
 def _print_summary(
@@ -1075,12 +1108,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--daily-stat",
-        choices=("mean", "median"),
+        choices=("mean", "median", "best2"),
         default=None,
         help=(
             "Summary statistic used to aggregate multiple shots taken on the same local "
-            "calendar day for trend fitting and plotting (default: mean; cannot be combined "
-            "with --no-daily)"
+            "calendar day for trend fitting and plotting: 'mean' (default), 'median', or "
+            "'best2' (mean of the two lowest of each sitting's first 3 usable shots within "
+            "+/-5 deg of their median yaw, with unconfirmed days down-weighted in GP fits "
+            "and drawn hollow; cannot be combined with --no-daily)"
         ),
     )
     parser.add_argument(

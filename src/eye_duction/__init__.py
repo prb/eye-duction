@@ -46,6 +46,7 @@ from eye_duction.plotting import (
 )
 from eye_duction.recovery import (
     DEFAULT_CLEARANCE_THRESHOLD,
+    DEFAULT_UNCONFIRMED_NOISE_SCALE,
     ClearanceForecast,
     ForecastStability,
     ForecastStabilityStatus,
@@ -61,6 +62,9 @@ from eye_duction.recovery import (
     fit_segmented_recovery,
 )
 from eye_duction.trend import (
+    BEST2_MAX_SHOTS,
+    BEST2_REPEATABILITY_TOL,
+    BEST2_YAW_WINDOW_DEG,
     ConfidenceBand,
     DailyAggregate,
     DailyStat,
@@ -72,12 +76,16 @@ from eye_duction.trend import (
 )
 
 __all__ = [
+    "BEST2_MAX_SHOTS",
+    "BEST2_REPEATABILITY_TOL",
+    "BEST2_YAW_WINDOW_DEG",
     "DEFAULT_CLEARANCE_THRESHOLD",
     "DEFAULT_FORECAST_DAYS",
     "DEFAULT_SIDEWAYS_MAX_PITCH_DEG",
     "DEFAULT_SIDEWAYS_MIN_YAW_DEG",
     "DEFAULT_STRAIGHT_AHEAD_RATIO",
     "DEFAULT_STRAIGHT_GAP_OVER_2R",
+    "DEFAULT_UNCONFIRMED_NOISE_SCALE",
     "MEAN_CORNEAL_DIAMETER_MM",
     "SIDEWAYS_STEEP_YAW_DEG",
     "Calibration",
