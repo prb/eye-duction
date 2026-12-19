@@ -1283,6 +1283,41 @@ def test_sideways_ray_stops_at_lid_crease_but_crosses_vessels(
     assert expected_gap[0] <= m.gap_px <= expected_gap[1]
 
 
+@pytest.mark.parametrize("scale", [1, 2])
+@pytest.mark.parametrize("has_wedge", [True, False])
+def test_sideways_measures_dim_wedge_that_meets_skin_of_similar_brightness(
+    has_wedge: bool, scale: int
+) -> None:
+    """A dim sclera wedge with no dark crease beyond it is measured, not reported as 0.00 (#48)."""
+    from eye_duction.detector import _measure_two_valley_conjunctiva
+
+    h, w = 120 * scale, 200 * scale
+    roi = np.zeros((h, w, 3), dtype=np.uint8)
+    roi[:, :] = (100, 130, 185)  # warm skin (BGR); its darkest channel is ~0.51 of the sclera's
+    iris, iris_r = Point2D(75.0 * scale, 60.0 * scale), 27.0 * scale
+    roi[45 * scale : 72 * scale, 104 * scale : 142 * scale] = (195, 200, 205)  # medial sclera
+
+    yy, xx = np.ogrid[:h, :w]
+    dist = np.hypot(xx - iris.x, yy - iris.y)
+    if has_wedge:
+        # Rises only ~0.12 above the iris (0.43 -> 0.55), then falls ~0.04 to skin.
+        roi[(xx < iris.x) & (dist <= iris_r + 5.0 * scale)] = (108, 112, 118)
+    roi[dist <= iris_r] = (84, 86, 88)
+
+    m = _measure_two_valley_conjunctiva(
+        roi_clean_bgr=roi,
+        mp_lat_roi=Point2D(36.0 * scale, 60.0 * scale),
+        mp_med_roi=Point2D(148.0 * scale, 60.0 * scale),
+        iris_roi=iris,
+        iris_radius=iris_r,
+    ).measurement
+    if has_wedge:
+        assert m.valid_rays >= 7
+        assert m.gap_px / scale == pytest.approx(5.0, abs=1.5)
+    else:
+        assert m.gap_px == 0.0
+
+
 def test_oblique_iris_fit_allows_for_foreshortened_eye_width() -> None:
     """At a steep head turn the iris can exceed 30% of the apparent eye width (#25)."""
     from eye_duction.detector import _refine_iris_oblique
