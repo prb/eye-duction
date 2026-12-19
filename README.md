@@ -8,13 +8,13 @@ Track right- or left-eye horizontal abduction (duction) over time from daily sel
 - **`0.0`** — iris fully buried at the eye's outer corner (lateral canthus)
 - **`4.0`** — eye pointing straight forward
 
-![Example sideways-mode verification overlays comparing partial abduction (1.39) and no visible gap (0.00)](docs/example_sideways_overlay.png)
+![Example sideways-mode verification overlays: a right eye with a visible gap (1.39) and a left eye with no gap detected (0.00)](docs/example_sideways_overlay.png)
 
-*Sideways-mode verification overlays (`--mode sideways`): green circle marks the fitted oblique iris boundary, yellow marks the pupil, orange equator rays measure visible lateral sclera (`1.39` / `1.2 mm` on the left; `0.00` / no visible gap on the right, where fewer than 3 rays detect a sclera band), and the banner reports detected head pose.*
+*Sideways-mode verification overlays (`--mode sideways`), both eyes in one sitting: green circle marks the fitted oblique iris boundary, yellow marks the pupil, orange equator rays measure visible lateral sclera (`1.39` / `1.2 mm` for the right eye; `0.00` for the left eye, where no ray finds a sclera band), and the banner reports detected head pose. A `0.00` means no gap was detected. A thin, dim one can still be missed ([#48](https://github.com/prb/eye-duction/issues/48)), so check the overlay before reading it as full abduction.*
 
-![Example sideways-mode duction timeline with Gaussian Process recovery curve and companion head-pose panel](docs/example_timeline.png)
+![Example sideways-mode duction timeline with Gaussian Process trend and companion head-pose panel](docs/example_timeline.png)
 
-*Example sideways timeline (`--mode sideways --trend-model auto`): daily means with min–max whiskers, individual shots colored by head yaw (steep turns `>40°` ringed in red), GP smooth trend with 68%/95% CI cones and BIC-gated exponential recovery fit (provisional example projection), and the companion head-pose panel showing the `20–40°` target yaw band and skipped shots as hollow markers.*
+*Example sideways timeline (`--mode sideways --trend-model auto`): daily means with min–max whiskers, individual shots colored by head yaw (steep turns `>40°` ringed in red), GP smooth trend with 68%/95% CI cones, and the companion head-pose panel showing the `20–40°` target yaw band and skipped shots as hollow markers. These data show a plateau, so no recovery curve or projected date is drawn. The `0.00` on Dec 17 is a known missed gap (#48).*
 
 ## How It Works
 

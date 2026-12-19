@@ -70,6 +70,11 @@ _SIDEWAYS_AXIS_FAN_DEG: tuple[float, ...] = (-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.
 _CREASE_REBOUND = 0.05
 _CREASE_MIN_DIP = 0.10
 _CREASE_WARMING = 0.40
+# Past the sclera, brightness must drop by a quarter of its limbus-to-peak rise. The absolute
+# floor only guards against noise: a dim, thin wedge may rise by just ~0.11 in total, so a larger
+# floor rejects real sclera that meets skin of similar brightness (#48).
+_VALLEY2_MIN_DROP = 0.03
+_VALLEY2_MIN_DROP_OF_RISE = 0.25
 _SIDEWAYS_MIN_RAY_SPAN_PX = 2.0
 _SIDEWAYS_MIN_EYE_WIDTH_PX = 80.0
 _SIDEWAYS_WRONG_WAY_YAW_DEG = -15.0
@@ -726,7 +731,8 @@ def _measure_two_valley_conjunctiva_single(
         )
         min_after_peak = float(np.min(w_prof[peak_idx:look_end]))
         rise = peak_w - w_v1
-        if not hit_crease and (peak_w - min_after_peak) < max(0.060, 0.25 * rise):
+        min_drop = max(_VALLEY2_MIN_DROP, _VALLEY2_MIN_DROP_OF_RISE * rise)
+        if not hit_crease and (peak_w - min_after_peak) < min_drop:
             ray_spans.append(EquatorRaySpan(y_off, 0.0, 0.0, False))
             continue
 
