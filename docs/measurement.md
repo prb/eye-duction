@@ -1,6 +1,6 @@
 # How we think about measurement
 
-What this tool measures, how far to trust it, and what published work suggests we do next. The reference-set numbers come from one person's photos, so treat them as a worked example, not as norms. This is a home tracking tool, not a medical device.
+What this tool measures, how far to trust it, and what published work suggests we do next. The reference-set numbers come from one person's photos, so treat them as a worked example, not as norms. Millimetres are estimates: they assume an average iris 11.7 mm wide, so ratios between the two eyes are safer than absolute distances. This is a home tracking tool, not a medical device.
 
 ## Summary
 
@@ -96,7 +96,7 @@ This is also why sideways mode needs the head turned: facing the camera, the out
 | Head shifted 20 mm sideways between shots | 0.3 mm | Keep the head still |
 | Camera at 50 cm instead of very far away | +0.3 mm | Use the same distance every time |
 
-So parallax from camera distance is small and mostly constant. Small head turns matter more.
+So parallax from camera distance is small and mostly constant. Small head turns matter more. Moving the camera from 50 cm to 1 m would remove very little error, but would halve the pixels across the iris, so staying close at a consistent distance is the better trade.
 
 ## References
 
