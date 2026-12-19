@@ -7,7 +7,7 @@ What this tool measures, how far to trust it, and what published work suggests w
 - Published photo methods for abduction measure how far the iris moves away from the **inner** corner of the eye. They then compare the two eyes.
 - Our sideways mode measures the thin strip of white left at the **outer** corner. That strip is only a few pixels wide, so small errors matter a lot.
 - A change between two single sideways shots needs to be about 0.9 points before it is likely to be real. For averages of three shots it is about 0.5.
-- The inner-corner method looks promising on our photos, but the current iris fit and corner landmarks are not good enough for it yet.
+- The inner-corner method looks promising on our photos, but the current inner-corner landmark is not good enough for it yet.
 
 ## What published work does
 
@@ -67,11 +67,11 @@ We tried the published measurement on existing frontal photos, using the current
 
 This is encouraging, but **these are not yet measurements to rely on**:
 
-- **The iris circle is too small in far gaze.** An iris turned away from the camera looks like a narrow ellipse, and the circle fit settles inside it. The iris edge is then placed too far out, which overstates the movement.
-- **The inner-corner marker drifts.** It is usually the unrefined MediaPipe landmark, and in far gaze it can sit visibly away from the true corner.
+- **The inner-corner marker drifts.** It is usually the unrefined MediaPipe landmark. Against hand marks on 18 eye views from four sittings, it is typically 0.9 mm off and up to 2.1 mm.
+- **The iris edge is mostly sound.** An iris turned away from the camera looks like a narrow ellipse, so the fitted circle often looks too small. Its nose-side edge is still typically within 0.2 mm of the hand marks, with one miss of 1.1 mm.
 - **The baseline is noisy.** In millimetres, its spread is larger than the spread of the sideways gap (about 0.3 mm). The advantage is only that it is a small share of a much larger movement: roughly 6-10%, against about a quarter of a typical gap.
 
-Both landmarks are easy to see by eye in these photos, so the problem is in our detection and looks fixable.
+Both landmarks are easy to see by eye in these photos, so the problem is in our detection and looks fixable. The hand marks come from one reader who knew the dates.
 
 ## Roundness, distance and head turn
 
