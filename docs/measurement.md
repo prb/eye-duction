@@ -73,6 +73,31 @@ This is encouraging, but **these are not yet measurements to rely on**:
 
 Both landmarks are easy to see by eye in these photos, so the problem is in our detection and looks fixable.
 
+## Roundness, distance and head turn
+
+The eye is a ball, so a photo does not show rotation evenly. We estimated the size of each effect with a simple model: a 12 mm radius globe, an 11.7 mm iris, and an inner corner about 5 mm in front of the globe's centre. These are calculated values, not measurements, and the corner depth is an assumption.
+
+**Roundness favours the inner edge of the iris.** That edge stays near the front of the ball as the eye turns outward, so it moves almost evenly. The outer edge rolls out of sight:
+
+| Eye turned outward | Inner edge, movement per degree | Outer edge, head straight | Outer edge, head turned 30° |
+| --- | --- | --- | --- |
+| 30° | 0.21 mm | 0.11 mm | 0.18 mm |
+| 40° | 0.21 mm | 0.07 mm | 0.16 mm |
+| 50° | 0.20 mm | 0.04 mm | 0.14 mm |
+
+This is also why sideways mode needs the head turned: facing the camera, the outer edge barely moves near full abduction. The iris itself narrows to about 71% of its width at 45°, so its width in far gaze must not be used as the scale.
+
+**Other effects on a 9 mm movement at 45°:**
+
+| Effect | Approximate error | What to do |
+| --- | --- | --- |
+| Head turned 5° between the straight and far shots | 0.4-0.6 mm (up to about 1 mm if the corner sits deeper) | Keep the head still; check the pose difference between shots |
+| Looking at a nearby camera for the straight shot (both eyes turn in) | +0.7 mm at 50 cm, +0.3 mm at 1 m | Look at something far away, just above the camera |
+| Head shifted 20 mm sideways between shots | 0.3 mm | Keep the head still |
+| Camera at 50 cm instead of very far away | +0.3 mm | Use the same distance every time |
+
+So parallax from camera distance is small and mostly constant. Small head turns matter more.
+
 ## References
 
 1. Zhou Z, et al. A deep learning-based image analysis for assessing the extent of abduction in abducens nerve palsy patients before and after strabismus surgery. *Adv Ophthalmol Pract Res.* 2024;4(4):202-208. [PMC11526073](https://pmc.ncbi.nlm.nih.gov/articles/PMC11526073/)
