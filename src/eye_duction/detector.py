@@ -55,7 +55,7 @@ _MP_LEFT_IRIS_RING = (474, 475, 476, 477)
 MeasurementMode = Literal["axial", "sideways"]
 MeasuredEye = Literal["right", "left"]
 
-_SIDEWAYS_MIN_VALID_RAYS = 3
+SIDEWAYS_MIN_VALID_RAYS = 3
 # Upper bound on iris radius / eye width. A steep head turn foreshortens the eye width but not
 # the iris, so this must sit well above the ~0.22 typical of a moderate turn.
 _OBLIQUE_IRIS_MAX_RATIO = 0.36
@@ -889,7 +889,7 @@ def _measure_two_valley_conjunctiva_single(
 
     all_widths = [max(0.0, r.end_s_px - r.start_s_px) if r.valid else 0.0 for r in ray_spans]
     valid_rays = sum(1 for r in ray_spans if r.valid)
-    gap_px = float(np.percentile(all_widths, 75)) if valid_rays >= _SIDEWAYS_MIN_VALID_RAYS else 0.0
+    gap_px = float(np.percentile(all_widths, 75)) if valid_rays >= SIDEWAYS_MIN_VALID_RAYS else 0.0
 
     measurement = compute_sideways_measurement(
         gap_px=gap_px,
