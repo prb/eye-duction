@@ -74,7 +74,7 @@ See [How we think about measurement](docs/measurement.md) for how far to trust a
 
 ### Trend & Recovery Models
 
-Pass `--trend-model` to choose how the timeline curve and recovery projection are fitted:
+Pass `--trend-model` to choose how the timeline curve and recovery projection are fitted. Plotted confidence bands and projected-date intervals reflect only the scatter of the plotted scores (plus pooled within-day variance in GP fits, which is only an approximation for `median` and `best2`); they do **not** include calibration-reference error, head-pose bias, or same-sitting correlation (see [How we think about measurement](docs/measurement.md#what-the-trend-intervals-include)).
 
 - **`--trend-model linear` (default):** Global OLS linear trend with nested 68%/95% Student-$t$ confidence cones and exact Fieller projected `0.0` crossing interval.
 - **`--trend-model auto`:** Hybrid **Matérn-3/2 Gaussian Process smoother + BIC-gated exponential recovery**. Pre-recovery, the GP renders a calm, conservative smooth curve and nested 68%/95% uncertainty bands (incorporating pooled within-day shot variance when multiple photos exist per day) without assuming a turnaround. Once a sustained multi-day downslope clears BIC ($\Delta\text{BIC} \ge 4.0$) and distinct post-peak calendar-day ($\ge 3$ days) gates, an exponential recovery tail ($c + (y_p - c)e^{-k(t - t_p)_+}$, allowing a non-negative floor $c$ when recovery levels off above `0.0`) activates with half-life $t_{1/2}$, rolling-origin slip-rate stability checks, and projected clearance date (`--clearance-threshold`, default `0.2`, bootstrap 95% CI when stable), and serves as the GP's prior mean so forecast bands glide smoothly along the recovery curve.

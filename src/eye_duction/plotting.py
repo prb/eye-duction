@@ -64,7 +64,7 @@ def _midnight_ticks(
 
 def _fmt_slope(slope: float) -> str:
     clean = 0.0 if slope == 0.0 else slope
-    return f"{clean:+.3g}/day"
+    return f"{clean:+.2g}/day"
 
 
 def format_forecast_text(
@@ -189,7 +189,7 @@ def format_recovery_summary(
             else ""
         )
         if fit.family == "exp-decay" and fit.half_life_days is not None:
-            floor_s = f" ->~{fit.asymptote:.2f}" if fit.asymptote >= 0.05 else ""
+            floor_s = f" ->~{fit.asymptote:.1f}" if fit.asymptote >= 0.05 else ""
             fit_part = (
                 f"Recovering{since_s}{floor_s} "
                 f"(t1/2={fit.half_life_days:.1f}d, R^2={fit.r_squared:.2f}, n={fit.n})"
@@ -229,6 +229,10 @@ def format_recovery_summary(
 
 
 NOT_MEDICAL_NOTE = "Personal tracking from photos. Not a medical device; not for diagnosis."
+TREND_INTERVAL_NOTE = (
+    "Trend bands: scatter of plotted scores only "
+    "(calibration, pose, and same-sitting errors excluded)."
+)
 
 
 def plot_timeline(
@@ -473,7 +477,7 @@ def plot_timeline(
                         linestyle=":",
                         linewidth=1.1,
                         alpha=0.65,
-                        label=f"Fitted floor (~{rec.asymptote:.2f})",
+                        label=f"Fitted floor (~{rec.asymptote:.1f})",
                         zorder=1,
                     )
                 if analysis.clearance_threshold > 1e-9:
@@ -1226,6 +1230,16 @@ def plot_timeline(
         ax.set_xlabel("Date")
         fig.tight_layout(rect=(0.0, 0.025, 1.0, 1.0))
 
+    if has_plotted_curve:
+        fig.text(
+            0.01,
+            0.008,
+            TREND_INTERVAL_NOTE,
+            ha="left",
+            va="bottom",
+            fontsize=6.5,
+            color="#555555",
+        )
     fig.text(0.99, 0.008, NOT_MEDICAL_NOTE, ha="right", va="bottom", fontsize=6.5, color="#555555")
 
     plot_path.parent.mkdir(parents=True, exist_ok=True)

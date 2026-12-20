@@ -59,16 +59,26 @@ Control them when taking the photo. Keep the head position the same, look as far
 
 ## When is a change real?
 
-The repeatability coefficient is 2.77 times the standard deviation of repeat measurements on the same person. 95% of differences between two repeats should fall below it [5]. We treat a smaller change as indistinguishable from noise.
+The repeatability coefficient is $2.77 \times \text{SD}$ ($1.96 \times \sqrt{2} \times \text{SD}$), where SD is the pooled within-day standard deviation of repeat measurements on the same person. 95% of differences between two repeats should fall below it [5]. We treat a smaller change as indistinguishable from noise.
 
-For the right eye in sideways mode, at head turns up to 40° (26 shots, 9 days with repeats):
+Because $2.77$ already accounts for both sides of a two-reading comparison, comparing two independent averages of $n$ shots divides by $\sqrt{n}$ (for $n = 3$, $2.77 \times \text{SD} / \sqrt{3}$).
 
-| Comparing | Difference needed |
-| --- | --- |
-| Two single shots | about 0.9 points (0.8 mm) |
-| Two averages of three shots | about 0.5 points (0.4 mm) |
+In sideways mode at head turns up to 40° (calibrated against a single `STRAIGHT` reference photo at ~0.86 mm per point):
 
-The second row assumes the errors in the three shots are independent. Shots taken seconds apart may share an error, so it is a best case. These figures were calculated with the fix for false zeros in [#49](https://github.com/prb/eye-duction/pull/49).
+| Comparing | Right eye (26 shots, 9 repeat days, SD 0.32) | Left eye (18 shots, 5 repeat days, SD 0.67) |
+| --- | --- | --- |
+| Two single shots | about 0.9 points (0.8 mm) | about 1.8 points (1.6 mm) |
+| Two averages of three shots | about 0.5 points (0.4 mm) | about 1.1 points (0.9 mm) |
+
+The second row assumes the errors in the three shots are independent and that daily values are arithmetic means. Shots taken seconds apart may share pose or fatigue errors, and every calibrated score shares any error in the single `STRAIGHT` baseline, so these limits are a best case. These figures were calculated with the fix for false zeros in [#49](https://github.com/prb/eye-duction/pull/49).
+
+### What the trend intervals include
+
+The confidence bands and projected-date intervals on timeline charts and CLI summaries reflect only the scatter of the plotted scores:
+
+- **Linear and segmented recovery fits (`linear`, `exp-decay`, `hinge-linear`):** reflect variation of the plotted daily points around the fitted curve; they do not propagate the repeatability limits above.
+- **GP fits (`gp`, `auto`):** add pooled within-day variance (`pooled_var / n`) across multi-shot days, which is exact for a daily `mean` under independent shots but only an approximation for `median` and for `best2` (an order statistic drawn from a subset of shots).
+- **Excluded from every model:** calibration-reference error, systematic head-pose drift between days, and correlation among repeat shots taken in the same sitting. Treat plotted intervals as conditional on the recorded scores, not as full uncertainty on true anatomical change.
 
 ## How small a weakness can we see?
 
