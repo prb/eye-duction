@@ -1066,41 +1066,6 @@ def test_steep_head_turns_are_ringed_and_target_band_is_bounded(
     assert bands == ([] if band is None else [band])
 
 
-@pytest.mark.parametrize("sign", [1.0, -1.0])
-def test_steep_turn_comparison_shows_results_with_and_without(sign: float) -> None:
-    """Steep shots are counted for either eye and left out of the second line and trend (#62)."""
-
-    def shot(day: int, yaw: float, score: float, status: str = "ok") -> TimeSeriesRecord:
-        return replace(_sideways_rec(day, sign * yaw, status=status), score=score)
-
-    records = [
-        shot(0, 30.0, 1.0),
-        shot(0, 40.0, 1.2),  # exactly at the limit is not steep
-        shot(0, 45.0, 3.0),
-        shot(1, 31.0, 0.9),
-        shot(1, 46.0, 9.0, status="excluded_yaw"),
-    ]
-    text = _steep_turn_comparison(records)
-    assert text is not None
-    title, with_them, without, trend = text.splitlines()
-    assert title.startswith("Effect of 1 shot(s)")
-    assert "4 shots, average 1.52, within-day spread (SD) 1.10" in with_them
-    assert "3 shots, average 1.03, within-day spread (SD) 0.14" in without
-    assert "Linear trend: -0.2/day" in trend
-    assert len((_steep_turn_comparison(records, include_trend=False) or "").splitlines()) == 3
-
-
-def test_steep_turn_comparison_edge_cases() -> None:
-    """Nothing is printed without steep shots; all-steep series and single shots are handled."""
-    assert _steep_turn_comparison([]) is None
-    assert _steep_turn_comparison([_sideways_rec(0, 32.0), _sideways_rec(1, 35.0)]) is None
-    all_steep = _steep_turn_comparison([_sideways_rec(0, 44.0), _sideways_rec(1, 45.0)])
-    assert all_steep is not None
-    assert "2 shots, average 1.05, no day with repeat shots" in all_steep
-    assert "Without them:           0 shots" in all_steep
-    assert "too few shots for a trend" in all_steep
-
-
 def test_aggregate_by_day_best2_yaw_window_and_repeatability() -> None:
     """best2 averages the 2 lowest shots within +/-5 deg of median yaw and tracks confirmation."""
     d0 = datetime(2026, 12, 8, 9, 0, tzinfo=UTC)
@@ -1449,3 +1414,38 @@ def test_charts_say_they_are_not_a_medical_device(
         records, tmp_path / "t.png", mode="sideways", show_pose_panel=with_pose_panel
     )
     assert any("Not a medical device" in t for t in texts)
+
+
+@pytest.mark.parametrize("sign", [1.0, -1.0])
+def test_steep_turn_comparison_shows_results_with_and_without(sign: float) -> None:
+    """Steep shots are counted for either eye and left out of the second line and trend (#62)."""
+
+    def shot(day: int, yaw: float, score: float, status: str = "ok") -> TimeSeriesRecord:
+        return replace(_sideways_rec(day, sign * yaw, status=status), score=score)
+
+    records = [
+        shot(0, 30.0, 1.0),
+        shot(0, 40.0, 1.2),  # exactly at the limit is not steep
+        shot(0, 45.0, 3.0),
+        shot(1, 31.0, 0.9),
+        shot(1, 46.0, 9.0, status="excluded_yaw"),
+    ]
+    text = _steep_turn_comparison(records)
+    assert text is not None
+    title, with_them, without, trend = text.splitlines()
+    assert title.startswith("Effect of 1 shot(s)")
+    assert "4 shots, average 1.52, within-day spread (SD) 1.10" in with_them
+    assert "3 shots, average 1.03, within-day spread (SD) 0.14" in without
+    assert "Linear trend: -0.2/day" in trend
+    assert len((_steep_turn_comparison(records, include_trend=False) or "").splitlines()) == 3
+
+
+def test_steep_turn_comparison_edge_cases() -> None:
+    """Nothing is printed without steep shots; all-steep series and single shots are handled."""
+    assert _steep_turn_comparison([]) is None
+    assert _steep_turn_comparison([_sideways_rec(0, 32.0), _sideways_rec(1, 35.0)]) is None
+    all_steep = _steep_turn_comparison([_sideways_rec(0, 44.0), _sideways_rec(1, 45.0)])
+    assert all_steep is not None
+    assert "2 shots, average 1.05, no day with repeat shots" in all_steep
+    assert "Without them:           0 shots" in all_steep
+    assert "too few shots for a trend" in all_steep
