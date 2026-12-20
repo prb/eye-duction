@@ -16,7 +16,17 @@ What this tool measures, how far to trust it, and what published work suggests w
 
 **Comparison with the other eye.** The same paper, citing Holmes et al. [2], defines *relative abduction* as the affected eye's absolute abduction divided by the other eye's. Its unaffected eyes averaged about 10 mm with a standard deviation of about 2.4 mm. People differ that much, so a person's own other eye is a better reference than a population average. This assumes the other eye is healthy.
 
-**Reliability.** In a study of 23 people with sixth nerve palsy and 3 controls [2], photographs taken by two examiners agreed closely (intraclass correlation 0.98 for absolute and 0.97 for relative abduction). Both followed the clinical 0 to -5 grade (Spearman -0.96). For comparison, two examiners using a ruler on the limbus test differed by up to 4 mm in 95% of cases [3]. Photographic measurement has also matched clinical grading in Graves' orbitopathy, most strongly for sideways and upward gaze [4]. In 104 healthy adults aged 20 to 40, a photographic limbus test put full abduction at 46.4° on average [6].
+**Reliability.** In a study of 23 people with sixth nerve palsy and 3 controls [2], photographs taken by two examiners agreed closely (intraclass correlation 0.98 for absolute and 0.97 for relative abduction). Both followed the clinical 0 to -5 grade (Spearman -0.96). For comparison, two examiners using a ruler on the limbus test differed by up to 4 mm in 95% of cases [3]. In Graves' orbitopathy, photographic angles followed clinical grades only weakly for abduction (Spearman -0.32), and better for upward gaze (-0.53 to -0.63) [4]. In 104 healthy adults aged 20 to 40, a photographic limbus test put full abduction at 46.4° on average [6].
+
+**Mild weakness is hard to see in a group.** The Graves' study [4] measured these abduction angles:
+
+| Clinical grade | Average abduction | Standard deviation | Number measured |
+| --- | --- | --- | --- |
+| Normal | 46.9° | 8.0° | 18 |
+| -1 to -2 | 42.1° | 9.2° | 52 |
+| -3 to -4 | 31.3° | 15.1° | 14 |
+
+Normal and -1 to -2 were not significantly different (p = 0.16); -3 to -4 differed from both. People varied by more than the mild group's average loss of about 5°. Comparing one person's two eyes over time avoids much of that variation, but the change must still exceed the error between repeat shots. The study did not report that error.
 
 Those agreement scores are flattering for tracking one person. They rise when the people studied range from mild to severe, even if small differences can't be told apart. To judge a change in one person, use the repeatability figures [below](#when-is-a-change-real) instead.
 
@@ -128,6 +138,6 @@ So parallax from camera distance is small and mostly constant. Small head turns 
 1. Zhou Z, et al. A deep learning-based image analysis for assessing the extent of abduction in abducens nerve palsy patients before and after strabismus surgery. *Adv Ophthalmol Pract Res.* 2024;4(4):202-208. [PMC11526073](https://pmc.ncbi.nlm.nih.gov/articles/PMC11526073/)
 2. Holmes JM, Hohberger GG, Leske DA. Photographic and clinical techniques for outcome assessment in sixth nerve palsy. *Ophthalmology.* 2001;108(7):1300-1307. [PubMed 11425691](https://pubmed.ncbi.nlm.nih.gov/11425691/) (abstract only)
 3. Kupersmith MJ, Fazzone HE. Comparing ocular muscle limitation tests for clinical trial use. *Arch Ophthalmol.* 2004;122:347-348. [PubMed 15006847](https://pubmed.ncbi.nlm.nih.gov/15006847/) (abstract only)
-4. Leite CA, Pereira TS, Chiang J, Pieroni Gonçalves AC, Monteiro MLR. Evaluation of ocular versions in Graves' orbitopathy: correlation between the qualitative clinical method and the quantitative photographic method. *J Ophthalmol.* 2020;2020:9758153. [PMC7422460](https://pmc.ncbi.nlm.nih.gov/articles/PMC7422460/) (abstract only)
+4. Leite CA, Pereira TS, Chiang J, Pieroni Gonçalves AC, Monteiro MLR. Evaluation of ocular versions in Graves' orbitopathy: correlation between the qualitative clinical method and the quantitative photographic method. *J Ophthalmol.* 2020;2020:9758153. [PMC7422460](https://pmc.ncbi.nlm.nih.gov/articles/PMC7422460/)
 5. Gerke O, et al. How to assess intra- and inter-observer agreement with quantitative PET using variance component analysis. *BMC Med Imaging.* 2016. [PMC5031256](https://pmc.ncbi.nlm.nih.gov/articles/PMC5031256)
 6. Lim HW, et al. Clinical measurement of the angle of ocular movements in the nine cardinal positions of gaze. *Ophthalmology.* 2014;121(4):870-876. [PubMed 24412281](https://pubmed.ncbi.nlm.nih.gov/24412281/) (abstract only)
