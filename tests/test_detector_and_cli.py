@@ -611,6 +611,42 @@ def test_refine_pupil_ignores_dark_shadow_outside_the_iris() -> None:
     assert abs(limited[0].x - 97.0) <= 2.0
 
 
+@pytest.mark.parametrize("scale", [0.5, 1.0, 3.0])
+@pytest.mark.parametrize("half_width", [1.0, 0.65])
+@pytest.mark.parametrize("start_offset", [-0.2, 0.0, 0.3])
+def test_find_nasal_iris_edge_round_and_narrow(
+    scale: float, half_width: float, start_offset: float
+) -> None:
+    """The nose-side edge is found for a round iris and for one narrowed by far gaze."""
+    import cv2
+
+    from eye_duction.detector import _find_nasal_iris_edge
+
+    r = 40.0 * scale
+    size = round(240 * scale)
+    cx, cy = 100.0 * scale, 120.0 * scale
+    img = np.full((size, size, 3), 200, dtype=np.uint8)
+    axes = (round(r * half_width), round(r))
+    cv2.ellipse(img, (round(cx), round(cy)), axes, 0.0, 0.0, 360.0, (60, 80, 100), -1)
+    cv2.circle(img, (round(cx), round(cy)), round(0.35 * r * half_width), (10, 10, 10), -1)
+
+    edge = _find_nasal_iris_edge(img, Point2D(cx + start_offset * r, cy), r)
+    assert edge is not None
+    # Rows reach half a radius below the center, where a round iris is slightly narrower.
+    assert abs(edge - (cx + axes[0])) <= 0.08 * r + 1.0
+
+
+def test_find_nasal_iris_edge_returns_none_without_a_clear_edge() -> None:
+    """Plain, tiny or cropped inputs give no edge rather than a guess."""
+    from eye_duction.detector import _find_nasal_iris_edge
+
+    plain = np.full((200, 200, 3), 120, dtype=np.uint8)
+    assert _find_nasal_iris_edge(plain, Point2D(80.0, 100.0), 30.0) is None
+    assert _find_nasal_iris_edge(plain, Point2D(80.0, 100.0), 2.0) is None
+    assert _find_nasal_iris_edge(plain, Point2D(195.0, 100.0), 30.0) is None
+    assert _find_nasal_iris_edge(plain, Point2D(80.0, 400.0), 30.0) is None
+
+
 def test_cli_rejects_daily_stat_with_no_daily(tmp_path: Path) -> None:
     """Explicitly passing --daily-stat together with --no-daily fails fast with exit code 2."""
     with pytest.raises(SystemExit) as exc_info:
