@@ -1381,9 +1381,9 @@ class RightEyeDetector:
         for eye in ("right", "left"):
             lat, med, iris, iris_r, _full, pose = self._detect_coarse_landmarks(rgb, eye=eye)
             own = rgb if eye == "right" else mirrored
+            outer.append(lat)
             if eye == "left":
                 lat, med, iris = flip(lat), flip(med), flip(iris)
-            outer.append(lat if eye == "right" else flip(lat))
             canthus = _find_medial_canthus(own, lat, med)
             if canthus is None:
                 raise DetectionError(f"Could not find the inner corner of the {eye} eye")

@@ -472,7 +472,12 @@ def test_abduction_movement_ignores_head_tilt_and_distance(
 def test_abduction_movement_uses_medians_and_skips_unusable_shots() -> None:
     """One bad straight or side shot does not move the result; turned heads are skipped."""
     result = compute_abduction_movement(
-        [_face_on_shot(9.0, 9.0, yaw=2.0), _face_on_shot(9.0, 9.0), _face_on_shot(30.0, None)],
+        [
+            _face_on_shot(9.0, 9.0, yaw=2.0),
+            _face_on_shot(9.0, 9.0),
+            _face_on_shot(9.0, 9.0),
+            _face_on_shot(30.0, None),
+        ],
         [
             _face_on_shot(18.0, None),
             _face_on_shot(18.2, None, yaw=7.9),
@@ -486,7 +491,7 @@ def test_abduction_movement_uses_medians_and_skips_unusable_shots() -> None:
             _face_on_shot(None, 18.0),
         ],
     )
-    assert result.straight_shots == 3
+    assert result.straight_shots == 4
     assert result.skipped_shots == 2
     assert len(result.right_movements) == 3
     assert result.right == pytest.approx(9.0 / 11.7)
@@ -507,7 +512,7 @@ def test_abduction_movement_skips_shots_with_misplaced_corners() -> None:
 
 def test_abduction_movement_needs_three_shots_per_eye_for_a_percentage() -> None:
     """With too few shots for either eye, the movements are reported without a percentage."""
-    straight = [_face_on_shot(9.0, 9.0)]
+    straight = [_face_on_shot(9.0, 9.0)] * 3
     right, left = _face_on_shot(18.0, None), _face_on_shot(None, 19.0)
     full = compute_abduction_movement(straight, [right] * 3, [left] * 3)
     assert full.right_percent_of_left == pytest.approx(90.0)
@@ -518,6 +523,14 @@ def test_abduction_movement_needs_three_shots_per_eye_for_a_percentage() -> None
     turned = _face_on_shot(18.0, None, yaw=20.0)
     skipped = compute_abduction_movement(straight, [right, right, turned], [left] * 3)
     assert skipped.right_percent_of_left is None
+
+    # Straight shots set the baseline for both eyes, so they need the same minimum.
+    one_eye_hidden = [*straight[:2], _face_on_shot(9.0, None)]
+    for too_few in (straight[:1], straight[:2], one_eye_hidden):
+        assert (
+            compute_abduction_movement(too_few, [right] * 3, [left] * 3).right_percent_of_left
+            is None
+        )
 
 
 def test_abduction_movement_validation() -> None:

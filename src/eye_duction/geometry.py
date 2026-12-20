@@ -313,7 +313,8 @@ DEFAULT_MAX_YAW_CHANGE_DEG = 8.0
 # Largest change in inner-corner distance relative to outer-corner distance. Good shots changed
 # by up to 5.6%; misplaced inner corners on one small photo changed it by 17%.
 _MAX_SCALE_CHANGE = 0.10
-# Fewer usable side-gaze shots per eye than this give movements but no percentage.
+# Fewer usable straight or side-gaze shots per eye than this give movements but no percentage.
+# With one straight shot at a time, one sitting's percentage ranged from 92% to 106%.
 DEFAULT_MIN_SHOTS_PER_EYE = 3
 
 
@@ -323,8 +324,9 @@ class AbductionMovement:
 
     Movements are in iris widths, one per usable shot. ``right_percent_of_left`` compares the
     medians of the two eyes and does not depend on the iris width. It is ``None`` when either
-    eye has too few usable shots to trust it. Skipped shots had too much head turn, no visible
-    iris edge, or inner corners that disagree with the straight shots.
+    eye has too few usable straight or side-gaze shots to trust it. Skipped side-gaze shots had
+    too much head turn, no visible iris edge, or inner corners that disagree with the straight
+    shots.
     """
 
     right_movements: tuple[float, ...]
@@ -392,6 +394,7 @@ def compute_abduction_movement(
     straight_yaw = median(shot.head_pose.yaw_deg for shot in straight)
 
     skipped = 0
+    fewest_usable = len(straight)
     movements: list[tuple[float, ...]] = []
     for name, right_eye, shots in (("right", True, right_gaze), ("left", False, left_gaze)):
         base = [
@@ -417,9 +420,10 @@ def compute_abduction_movement(
         if median(moved) <= 0.0:
             raise ValueError(f"the {name} eye did not move outward from the straight shots")
         movements.append(tuple(moved))
+        fewest_usable = min(fewest_usable, len(base), len(moved))
 
     right, left = median(movements[0]), median(movements[1])
-    enough = min(len(moved) for moved in movements) >= min_shots_per_eye
+    enough = fewest_usable >= min_shots_per_eye
     return AbductionMovement(
         right_movements=movements[0],
         left_movements=movements[1],
