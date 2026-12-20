@@ -130,6 +130,14 @@ def test_no_usable_photos_still_exports(tmp_path: Path) -> None:
     )
 
 
+def test_every_exported_note_says_it_is_not_a_medical_device(tmp_path: Path) -> None:
+    _export(tmp_path, *SITTINGS)
+    notes = list(tmp_path.glob("*.md"))
+    assert len(notes) == 2
+    for note in notes:
+        assert "Not a medical device" in note.read_text(encoding="utf-8")
+
+
 def test_export_contains_no_photo_names_or_paths(tmp_path: Path) -> None:
     _export(tmp_path, *SITTINGS)
     for path in tmp_path.iterdir():

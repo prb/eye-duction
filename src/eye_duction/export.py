@@ -30,8 +30,9 @@ BLOCK_END = "<!-- eye-duction:end -->"
 _BLOCK_WARNING = "<!-- Generated: changes inside this block are replaced. -->"
 
 _METHOD = (
-    "Home measurements from photos, not clinical ones. *Est. mm* is the white visible beyond "
-    "the iris at full outward gaze, scaled from iris size assuming an average "
+    "**Not a medical device; not for diagnosis.** Home measurements from photos, not clinical "
+    "ones. *Est. mm* is the white visible beyond the iris at full outward gaze, scaled from "
+    "iris size assuming an average "
     f"{MEAN_CORNEAL_DIAMETER_MM:g} mm cornea. *Tool score* is the same gap compared with "
     "looking straight ahead (0 = none visible, 4 = as much as straight ahead); it is **not** "
     "the clinical 0 to -4 abduction grade. Both rise with head turn, so compare readings "

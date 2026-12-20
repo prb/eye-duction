@@ -1391,3 +1391,24 @@ def test_best2_first_three_cap_guards_against_uneven_shot_count_bias() -> None:
 
     assert abs(statistics.mean(capped_drifts)) < 0.04
     assert statistics.mean(uncapped_drifts) < -0.22
+
+
+@pytest.mark.parametrize("with_pose_panel", [False, True])
+def test_charts_say_they_are_not_a_medical_device(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_pose_panel: bool
+) -> None:
+    from matplotlib.figure import Figure
+
+    texts: list[str] = []
+    real_savefig = Figure.savefig
+
+    def _spy_savefig(self: Figure, fname: str | Path) -> None:
+        texts.extend(t.get_text() for t in self.texts)
+        real_savefig(self, fname)
+
+    monkeypatch.setattr(Figure, "savefig", _spy_savefig)
+    records = [_sideways_rec(day, 30.0) for day in (1, 2, 3)]
+    write_timeline_plot(
+        records, tmp_path / "t.png", mode="sideways", show_pose_panel=with_pose_panel
+    )
+    assert any("Not a medical device" in t for t in texts)
