@@ -49,6 +49,7 @@ from eye_duction.metadata import (
 )
 from eye_duction.plotting import (
     DEFAULT_FORECAST_DAYS,
+    TREND_INTERVAL_NOTE,
     PosePoint,
     format_recovery_summary,
     format_trend_summary,
@@ -909,7 +910,7 @@ def _describe_shots(records: Sequence[TimeSeriesRecord]) -> str:
         return "0 shots"
     scores = [score for _, score in scored]
     days = [d for d in aggregate_by_day([t for t, _ in scored], scores) if d.std_dev is not None]
-    text = f"{len(scores)} shots, average {sum(scores) / len(scores):.2f}"
+    text = f"{len(scores)} shots, average {sum(scores) / len(scores):.1f}"
     extra_shots = sum(d.count - 1 for d in days)
     if extra_shots == 0:
         return f"{text}, no day with repeat shots"
@@ -973,18 +974,18 @@ def _print_daily_summary(aggregates: Sequence[DailyAggregate], stat: DailyStat) 
     print("-" * len(header))
     for agg in aggregates:
         range_s = (
-            f"{agg.min_value:.2f}-{agg.max_value:.2f}" if agg.count > 1 else f"{agg.value:.2f}"
+            f"{agg.min_value:.1f}-{agg.max_value:.1f}" if agg.count > 1 else f"{agg.value:.1f}"
         )
         sd_s = f"{agg.std_dev:.2f}" if agg.std_dev is not None else "-"
         if stat == "best2":
             status_s = "confirmed" if agg.confirmed else "unconfirmed"
             print(
-                f"{agg.day.isoformat():<12} {agg.count:>3} {agg.value:>7.2f} "
+                f"{agg.day.isoformat():<12} {agg.count:>3} {agg.value:>7.1f} "
                 f"{range_s:>12} {sd_s:>7}  {status_s:<11}"
             )
         else:
             print(
-                f"{agg.day.isoformat():<12} {agg.count:>3} {agg.value:>7.2f} "
+                f"{agg.day.isoformat():<12} {agg.count:>3} {agg.value:>7.1f} "
                 f"{range_s:>12} {sd_s:>7}"
             )
 
@@ -1012,7 +1013,7 @@ def _print_summary(
         )
         print(
             f"Mode: sideways | Eye: {eye} | Calibration{src_note}: "
-            f"0.0 anchor=0.0 mm, 4.0 anchor={baseline_2r:.3f} x 2r (~{baseline_mm:.1f} mm)\n"
+            f"0.0 anchor=0.0 mm, 4.0 anchor={baseline_2r:.2f} x 2r (~{baseline_mm:.1f} mm)\n"
         )
         header = (
             f"{'Timestamp':<26} {'File':<16} {'Score':>6} {'Raw':>6} "
@@ -1042,9 +1043,9 @@ def _print_summary(
     print("-" * len(header))
     for rec in records:
         ts_str = rec.timestamp.isoformat(timespec="seconds")
-        score_s = f"{rec.score:.2f}" if rec.score is not None else "-"
-        raw_s = f"{rec.score_raw:.2f}" if rec.score_raw is not None else "-"
-        yaw_s = f"{rec.head_yaw_deg:+.1f}d" if rec.head_yaw_deg is not None else "-"
+        score_s = f"{rec.score:.1f}" if rec.score is not None else "-"
+        raw_s = f"{rec.score_raw:.1f}" if rec.score_raw is not None else "-"
+        yaw_s = f"{rec.head_yaw_deg:+.0f}d" if rec.head_yaw_deg is not None else "-"
         gap_s = f"{rec.lateral_sclera_px:.1f}" if rec.lateral_sclera_px is not None else "-"
         if rec.status == "ok":
             status_s = "ok (no white found: check by eye)" if rec.check_by_eye else "ok"
@@ -1390,6 +1391,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"\n{format_trend_summary(trend)}")
         else:
             print(f"\n{format_recovery_summary(analysis)}")
+        print(f"Note: {TREND_INTERVAL_NOTE}")
     elif not args.no_trend and use_daily:
         valid_ok = sum(1 for r in records if r.status == "ok" and r.score is not None)
         if valid_ok >= 2 and len(daily_aggs) < 2:

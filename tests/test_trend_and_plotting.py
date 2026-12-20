@@ -1420,10 +1420,16 @@ def test_best2_first_three_cap_guards_against_uneven_shot_count_bias() -> None:
 
 
 @pytest.mark.parametrize("with_pose_panel", [False, True])
-def test_charts_say_they_are_not_a_medical_device(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_pose_panel: bool
+@pytest.mark.parametrize("include_trend", [False, True])
+def test_charts_footer_notes_medical_disclaimer_and_trend_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    with_pose_panel: bool,
+    include_trend: bool,
 ) -> None:
     from matplotlib.figure import Figure
+
+    from eye_duction.plotting import TREND_INTERVAL_NOTE
 
     texts: list[str] = []
     real_savefig = Figure.savefig
@@ -1435,9 +1441,14 @@ def test_charts_say_they_are_not_a_medical_device(
     monkeypatch.setattr(Figure, "savefig", _spy_savefig)
     records = [_sideways_rec(day, 30.0) for day in (1, 2, 3)]
     write_timeline_plot(
-        records, tmp_path / "t.png", mode="sideways", show_pose_panel=with_pose_panel
+        records,
+        tmp_path / "t.png",
+        mode="sideways",
+        include_trend=include_trend,
+        show_pose_panel=with_pose_panel,
     )
     assert any("Not a medical device" in t for t in texts)
+    assert any(TREND_INTERVAL_NOTE in t for t in texts) is include_trend
 
 
 @pytest.mark.parametrize("sign", [1.0, -1.0])
@@ -1458,8 +1469,8 @@ def test_steep_turn_comparison_shows_results_with_and_without(sign: float) -> No
     assert text is not None
     title, with_them, without, trend = text.splitlines()
     assert title.startswith("Effect of 1 shot(s)")
-    assert "4 shots, average 1.52, within-day spread (SD) 1.10" in with_them
-    assert "3 shots, average 1.03, within-day spread (SD) 0.14" in without
+    assert "4 shots, average 1.5, within-day spread (SD) 1.10" in with_them
+    assert "3 shots, average 1.0, within-day spread (SD) 0.14" in without
     assert "Linear trend: -0.2/day" in trend
     assert len((_steep_turn_comparison(records, include_trend=False) or "").splitlines()) == 3
 
@@ -1470,6 +1481,6 @@ def test_steep_turn_comparison_edge_cases() -> None:
     assert _steep_turn_comparison([_sideways_rec(0, 32.0), _sideways_rec(1, 35.0)]) is None
     all_steep = _steep_turn_comparison([_sideways_rec(0, 44.0), _sideways_rec(1, 45.0)])
     assert all_steep is not None
-    assert "2 shots, average 1.05, no day with repeat shots" in all_steep
+    assert "2 shots, average 1.1, no day with repeat shots" in all_steep
     assert "Without them:           0 shots" in all_steep
     assert "too few shots for a trend" in all_steep

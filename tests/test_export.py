@@ -85,9 +85,9 @@ def _rows(text: str) -> list[str]:
 def test_data_table_has_a_row_per_sitting_and_eye_newest_first(tmp_path: Path) -> None:
     _export(tmp_path, *SITTINGS)
     assert _rows((tmp_path / DATA_FILENAME).read_text(encoding="utf-8")) == [
-        "| 2026-12-15 | right | 2 of 2 | 28-45° | 1.3 (1.1-1.5) | 1.30 (1.10-1.50) | steep turn |",
+        "| 2026-12-15 | right | 2 of 2 | 28-45° | 1.3 (1.1-1.5) | 1.3 (1.1-1.5) | steep turn |",
         "| 2026-12-15 | left | 0 of 1 | - | - | - |  |",
-        "| 2026-12-14 | right | 1 of 1 | 30° | 1.0 | 1.00 |  |",
+        "| 2026-12-14 | right | 1 of 1 | 30° | 1.0 | 1.0 |  |",
         "| 2026-12-14 | left | 0 of 0 | - | - | - |  |",
     ]
 
@@ -97,8 +97,8 @@ def test_note_covers_latest_sitting_ordered_by_head_turn(tmp_path: Path) -> None
     text = (tmp_path / note_filename(T0.date())).read_text(encoding="utf-8")
     assert text.startswith("---\ndate: 2026-12-15\n")
     assert _rows(text) == [
-        "| right | 28° | 1.1 | 1.10 | 09:42 |  |",
-        "| right | 45° | 1.5 | 1.50 | 09:42 | steep turn |",
+        "| right | 28° | 1.1 | 1.1 | 09:42 |  |",
+        "| right | 45° | 1.5 | 1.5 | 09:42 | steep turn |",
     ]
     assert "1 more photo could not be measured." in text
     assert f"]({chart_filename('right')})" in text
@@ -118,7 +118,7 @@ def test_rerun_is_stable_and_later_photos_update_the_note(tmp_path: Path) -> Non
     later = _photo("secret-e.jpg", -31.0, 0.4, T0 + timedelta(minutes=10))
     assert _export(tmp_path, *SITTINGS, later)[note.name] == "updated"
     text = note.read_text(encoding="utf-8")
-    assert "| left | 31° | 0.4 | 0.40 | 09:52 |" in text
+    assert "| left | 31° | 0.4 | 0.4 | 09:52 |" in text
     assert text.endswith("## Notes\n\nRan 7 miles.\n")
 
 
@@ -136,6 +136,35 @@ def test_every_exported_note_says_it_is_not_a_medical_device(tmp_path: Path) -> 
     assert len(notes) == 2
     for note in notes:
         assert "Not a medical device" in note.read_text(encoding="utf-8")
+
+
+def test_trend_export_notes_what_intervals_include(tmp_path: Path) -> None:
+    from eye_duction.plotting import TREND_INTERVAL_NOTE
+
+    _export(tmp_path, *SITTINGS)
+    note = tmp_path / note_filename(T0.date())
+    assert TREND_INTERVAL_NOTE not in note.read_text(encoding="utf-8")
+
+    # Single sitting with --trend draws no curve, so the note must not describe trend bands.
+    single_dir = tmp_path / "single"
+    one_day = SITTINGS[1:]
+    export_markdown(
+        [p[0] for p in one_day],
+        [p[1] for p in one_day],
+        single_dir,
+        include_trend=True,
+    )
+    assert TREND_INTERVAL_NOTE not in (single_dir / note_filename(T0.date())).read_text(
+        encoding="utf-8"
+    )
+
+    export_markdown(
+        [p[0] for p in SITTINGS],
+        [p[1] for p in SITTINGS],
+        tmp_path,
+        include_trend=True,
+    )
+    assert TREND_INTERVAL_NOTE in note.read_text(encoding="utf-8")
 
 
 def test_export_contains_no_photo_names_or_paths(tmp_path: Path) -> None:

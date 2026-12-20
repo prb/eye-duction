@@ -1627,3 +1627,141 @@ def test_medial_canthus_is_none_without_a_wedge() -> None:
     assert _find_medial_canthus(scene, Point2D(40.0, 100.0), Point2D(200.0, 100.0)) is None
     tiny = Point2D(199.0, 100.0)
     assert _find_medial_canthus(scene, tiny, Point2D(200.0, 100.0)) is None
+
+
+def test_write_csv_keeps_full_precision_while_display_rounds_scores(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """CSV preserves extra digits for downstream math; CLI display rounds scores to 1 decimal."""
+    from dataclasses import replace
+    from datetime import UTC, datetime
+
+    from eye_duction.cli import TimeSeriesRecord, _print_daily_summary, _print_summary, write_csv
+    from eye_duction.geometry import Calibration
+    from eye_duction.trend import aggregate_by_day
+
+    rec1 = TimeSeriesRecord(
+        timestamp=datetime(2026, 12, 18, 9, 0, tzinfo=UTC),
+        timestamp_source="exif",
+        filename="sample1.png",
+        status="ok",
+        error="",
+        score=1.26,
+        score_raw=1.26,
+        pupil_rel_pos=0.31234,
+        conjunctiva_score=1.26,
+        lateral_sclera_px=5.4321,
+        lateral_sclera_ratio=0.12345,
+        lateral_sclera_area_ratio=0.09876,
+        eye_width_px=112.345,
+        iris_radius_px=27.654,
+        head_yaw_deg=32.456,
+        head_pitch_deg=-3.456,
+        head_roll_deg=1.234,
+        full_face=True,
+        pupil_refined=True,
+        iris_refined=True,
+        lateral_canthus_refined=True,
+        medial_canthus_refined=True,
+        mode="sideways",
+        eye="right",
+        conjunctiva_gap_mm=1.0678,
+        conjunctiva_rays_found=8,
+        conjunctiva_rays_total=9,
+    )
+    rec2 = replace(
+        rec1,
+        timestamp=datetime(2026, 12, 18, 9, 5, tzinfo=UTC),
+        filename="sample2.png",
+        score=1.29,
+        score_raw=1.29,
+    )
+    out = tmp_path / "m.csv"
+    write_csv([rec1], out)
+    with out.open(encoding="utf-8") as f:
+        (row,) = csv.DictReader(f)
+
+    assert row["score"] == "1.260"
+    assert row["conjunctiva_gap_mm"] == "1.07"
+    assert row["head_yaw_deg"] == "32.46"
+
+    _print_summary([rec1], Calibration(straight_gap_over_2r=0.293), None, None, mode="sideways")
+    summary_out = capsys.readouterr().out
+    assert " 1.3 " in summary_out or " 1.3  " in summary_out
+    assert "+32d" in summary_out
+
+    aggs = aggregate_by_day([rec1.timestamp, rec2.timestamp], [1.26, 1.29])
+    _print_daily_summary(aggs, "mean")
+    daily_out = capsys.readouterr().out
+    assert "1.3-1.3" in daily_out
+    assert "0.02" in daily_out
+
+
+def test_cli_trend_prints_interval_scope_note(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """CLI prints what trend intervals cover whenever a trend summary is shown (#65)."""
+    from datetime import UTC, datetime, timedelta
+
+    import eye_duction.cli as cli_mod
+    from eye_duction.cli import TimeSeriesRecord
+    from eye_duction.geometry import Calibration
+    from eye_duction.plotting import TREND_INTERVAL_NOTE
+
+    t0 = datetime(2026, 12, 10, 9, 0, tzinfo=UTC)
+    fake_records = [
+        TimeSeriesRecord(
+            timestamp=t0 + timedelta(days=day),
+            timestamp_source="exif",
+            filename=f"d{day}.png",
+            status="ok",
+            error="",
+            score=2.0 - 0.2 * day,
+            score_raw=2.0 - 0.2 * day,
+            pupil_rel_pos=None,
+            conjunctiva_score=2.0 - 0.2 * day,
+            lateral_sclera_px=5.0,
+            lateral_sclera_ratio=0.1,
+            lateral_sclera_area_ratio=None,
+            eye_width_px=120.0,
+            iris_radius_px=27.0,
+            head_yaw_deg=32.0,
+            head_pitch_deg=0.0,
+            head_roll_deg=0.0,
+            full_face=True,
+            pupil_refined=True,
+            iris_refined=True,
+            lateral_canthus_refined=False,
+            medial_canthus_refined=False,
+            mode="sideways",
+            eye="right",
+            conjunctiva_gap_mm=1.2,
+            conjunctiva_rays_found=8,
+            conjunctiva_rays_total=9,
+        )
+        for day in range(4)
+    ]
+
+    def _fake_process(*_args: Any, **_kwargs: Any) -> tuple[list[TimeSeriesRecord], Calibration]:
+        return fake_records, Calibration(straight_gap_over_2r=0.3)
+
+    monkeypatch.setattr(cli_mod, "process_directory", _fake_process)
+    base_args = [
+        str(tmp_path),
+        "--mode",
+        "sideways",
+        "--no-calibrate",
+        "--no-overlays",
+        "--output",
+        str(tmp_path / "m.csv"),
+    ]
+    assert main(base_args) == 0
+    out = capsys.readouterr().out
+    assert TREND_INTERVAL_NOTE in out
+
+    assert main([*base_args, "--no-trend"]) == 0
+    out_no_trend = capsys.readouterr().out
+    assert TREND_INTERVAL_NOTE not in out_no_trend
