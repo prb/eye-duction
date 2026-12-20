@@ -313,6 +313,8 @@ DEFAULT_MAX_YAW_CHANGE_DEG = 8.0
 # Largest change in inner-corner distance relative to outer-corner distance. Good shots changed
 # by up to 5.6%; misplaced inner corners on one small photo changed it by 17%.
 _MAX_SCALE_CHANGE = 0.10
+# Fewer usable side-gaze shots per eye than this give movements but no percentage.
+DEFAULT_MIN_SHOTS_PER_EYE = 3
 
 
 @dataclass(frozen=True)
@@ -320,15 +322,16 @@ class AbductionMovement:
     """How far each iris moved outward between straight and full side gaze.
 
     Movements are in iris widths, one per usable shot. ``right_percent_of_left`` compares the
-    medians of the two eyes and does not depend on the iris width. Skipped shots had too much
-    head turn, no visible iris edge, or inner corners that disagree with the straight shots.
+    medians of the two eyes and does not depend on the iris width. It is ``None`` when either
+    eye has too few usable shots to trust it. Skipped shots had too much head turn, no visible
+    iris edge, or inner corners that disagree with the straight shots.
     """
 
     right_movements: tuple[float, ...]
     left_movements: tuple[float, ...]
     right: float
     left: float
-    right_percent_of_left: float
+    right_percent_of_left: float | None
     straight_shots: int
     skipped_shots: int
 
@@ -366,6 +369,7 @@ def compute_abduction_movement(
     left_gaze: Sequence[FaceOnShot],
     *,
     max_yaw_change_deg: float = DEFAULT_MAX_YAW_CHANGE_DEG,
+    min_shots_per_eye: int = DEFAULT_MIN_SHOTS_PER_EYE,
 ) -> AbductionMovement:
     """Measure each eye's outward movement in one sitting of face-on photos (#52).
 
@@ -376,6 +380,8 @@ def compute_abduction_movement(
     """
     if not math.isfinite(max_yaw_change_deg) or max_yaw_change_deg <= 0.0:
         raise ValueError("max_yaw_change_deg must be a finite positive number")
+    if min_shots_per_eye < 1:
+        raise ValueError("min_shots_per_eye must be at least 1")
     if not straight:
         raise ValueError("at least one straight-ahead shot is needed")
 
@@ -413,12 +419,13 @@ def compute_abduction_movement(
         movements.append(tuple(moved))
 
     right, left = median(movements[0]), median(movements[1])
+    enough = min(len(moved) for moved in movements) >= min_shots_per_eye
     return AbductionMovement(
         right_movements=movements[0],
         left_movements=movements[1],
         right=right,
         left=left,
-        right_percent_of_left=100.0 * right / left,
+        right_percent_of_left=100.0 * right / left if enough else None,
         straight_shots=len(straight),
         skipped_shots=skipped,
     )

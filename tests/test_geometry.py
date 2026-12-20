@@ -461,6 +461,7 @@ def test_abduction_movement_ignores_head_tilt_and_distance(
         [_face_on_shot(9.0, 8.0)],
         [_face_on_shot(9.0 + right, None, roll_deg=roll, px_per_mm=zoom)],
         [_face_on_shot(None, 8.0 + left, roll_deg=-roll, px_per_mm=zoom)],
+        min_shots_per_eye=1,
     )
     assert result.right == pytest.approx(right / 11.7)
     assert result.left == pytest.approx(left / 11.7)
@@ -478,7 +479,12 @@ def test_abduction_movement_uses_medians_and_skips_unusable_shots() -> None:
             _face_on_shot(12.0, None),
             _face_on_shot(25.0, None, yaw=8.1),
         ],
-        [_face_on_shot(None, 19.0), _face_on_shot(None, None)],
+        [
+            _face_on_shot(None, 19.0),
+            _face_on_shot(None, None),
+            _face_on_shot(None, 19.1),
+            _face_on_shot(None, 18.0),
+        ],
     )
     assert result.straight_shots == 3
     assert result.skipped_shots == 2
@@ -499,6 +505,21 @@ def test_abduction_movement_skips_shots_with_misplaced_corners() -> None:
         compute_abduction_movement(straight, [nudged], left)
 
 
+def test_abduction_movement_needs_three_shots_per_eye_for_a_percentage() -> None:
+    """With too few shots for either eye, the movements are reported without a percentage."""
+    straight = [_face_on_shot(9.0, 9.0)]
+    right, left = _face_on_shot(18.0, None), _face_on_shot(None, 19.0)
+    full = compute_abduction_movement(straight, [right] * 3, [left] * 3)
+    assert full.right_percent_of_left == pytest.approx(90.0)
+    for n_right, n_left in ((2, 3), (3, 2), (1, 1)):
+        few = compute_abduction_movement(straight, [right] * n_right, [left] * n_left)
+        assert few.right_percent_of_left is None
+        assert few.right == pytest.approx(9.0 / 11.7)
+    turned = _face_on_shot(18.0, None, yaw=20.0)
+    skipped = compute_abduction_movement(straight, [right, right, turned], [left] * 3)
+    assert skipped.right_percent_of_left is None
+
+
 def test_abduction_movement_validation() -> None:
     """Sittings that cannot give a meaningful percentage raise a clear error."""
     straight, right, left = (
@@ -516,6 +537,8 @@ def test_abduction_movement_validation() -> None:
         compute_abduction_movement(straight, right, [_face_on_shot(None, 18.0, yaw=20.0)])
     with pytest.raises(ValueError, match="right eye did not move outward"):
         compute_abduction_movement(straight, [_face_on_shot(8.0, None)], left)
+    with pytest.raises(ValueError, match="min_shots_per_eye"):
+        compute_abduction_movement(straight, right, left, min_shots_per_eye=0)
     with pytest.raises(ValueError, match="iris_width_px"):
         compute_abduction_movement([replace(straight[0], iris_width_px=0.0)], right, left)
     with pytest.raises(ValueError, match="max_yaw_change_deg"):
