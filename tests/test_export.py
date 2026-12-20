@@ -145,6 +145,19 @@ def test_trend_export_notes_what_intervals_include(tmp_path: Path) -> None:
     note = tmp_path / note_filename(T0.date())
     assert TREND_INTERVAL_NOTE not in note.read_text(encoding="utf-8")
 
+    # Single sitting with --trend draws no curve, so the note must not describe trend bands.
+    single_dir = tmp_path / "single"
+    one_day = SITTINGS[1:]
+    export_markdown(
+        [p[0] for p in one_day],
+        [p[1] for p in one_day],
+        single_dir,
+        include_trend=True,
+    )
+    assert TREND_INTERVAL_NOTE not in (single_dir / note_filename(T0.date())).read_text(
+        encoding="utf-8"
+    )
+
     export_markdown(
         [p[0] for p in SITTINGS],
         [p[1] for p in SITTINGS],

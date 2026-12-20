@@ -11,7 +11,7 @@ from importlib.metadata import version
 from pathlib import Path
 from typing import Literal
 
-from eye_duction.cli import TimeSeriesRecord, write_timeline_plot
+from eye_duction.cli import TimeSeriesRecord, _compute_records_trend, write_timeline_plot
 from eye_duction.detector import MeasuredEye
 from eye_duction.geometry import MEAN_CORNEAL_DIAMETER_MM
 from eye_duction.plotting import TREND_INTERVAL_NOTE
@@ -111,7 +111,7 @@ def note_block(
     records: RecordsByEye,
     charts: Sequence[MeasuredEye],
     *,
-    include_trend: bool = False,
+    has_trend: bool = False,
 ) -> str:
     """One sitting: a row per measured photo, by eye and then head turn, plus the charts."""
     flags = {p.filename: ", ".join(p.flags) for p in sitting.photos}
@@ -139,7 +139,7 @@ def note_block(
     if failed and rows:
         parts.append(f"{failed} more photo{'s' if failed > 1 else ''} could not be measured.")
     parts.append(_METHOD)
-    if include_trend and charts:
+    if has_trend:
         parts.append(TREND_INTERVAL_NOTE)
     parts.extend(f"![Timeline, {eye} eye]({chart_filename(eye)})" for eye in charts)
     parts.append(f"[All sittings]({DATA_FILENAME})")
@@ -190,13 +190,21 @@ def export_markdown(
     results: list[tuple[Path, WriteResult]] = []
 
     charts: list[MeasuredEye] = []
+    has_trend = False
     for eye in EYES:
         chart = output_dir / chart_filename(eye)
         existed = chart.exists()
+        trend = _compute_records_trend(by_eye[eye], daily=True)[0] if include_trend else None
         if write_timeline_plot(
-            by_eye[eye], chart, mode="sideways", eye=eye, include_trend=include_trend
+            by_eye[eye],
+            chart,
+            mode="sideways",
+            eye=eye,
+            include_trend=include_trend,
+            precomputed_trend=trend,
         ):
             charts.append(eye)
+            has_trend = has_trend or (trend is not None)
             results.append((chart, "updated" if existed else "created"))
 
     data_path = output_dir / DATA_FILENAME
@@ -220,7 +228,7 @@ def export_markdown(
             note_path,
             write_block(
                 note_path,
-                note_block(latest, records, charts, include_trend=include_trend),
+                note_block(latest, records, charts, has_trend=has_trend),
                 before=f"{front_matter}# Eye duction, {latest.day.isoformat()}\n\n",
                 after="\n## Notes\n\n",
             ),

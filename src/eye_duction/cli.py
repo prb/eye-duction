@@ -572,18 +572,18 @@ def write_csv(records: Sequence[TimeSeriesRecord], output_path: Path) -> None:
                     rec.timestamp_source,
                     rec.filename,
                     rec.status,
-                    _fmt_float(rec.score, 2),
-                    _fmt_float(rec.score_raw, 2),
-                    _fmt_float(rec.pupil_rel_pos, 3),
-                    _fmt_float(rec.conjunctiva_score, 2),
-                    _fmt_float(rec.lateral_sclera_px, 1),
-                    _fmt_float(rec.lateral_sclera_ratio, 3),
-                    _fmt_float(rec.lateral_sclera_area_ratio, 3),
-                    _fmt_float(rec.eye_width_px, 1),
-                    _fmt_float(rec.iris_radius_px, 1),
-                    _fmt_float(rec.head_yaw_deg, 1),
-                    _fmt_float(rec.head_pitch_deg, 1),
-                    _fmt_float(rec.head_roll_deg, 1),
+                    _fmt_float(rec.score, 3),
+                    _fmt_float(rec.score_raw, 3),
+                    _fmt_float(rec.pupil_rel_pos, 4),
+                    _fmt_float(rec.conjunctiva_score, 3),
+                    _fmt_float(rec.lateral_sclera_px, 2),
+                    _fmt_float(rec.lateral_sclera_ratio, 4),
+                    _fmt_float(rec.lateral_sclera_area_ratio, 4),
+                    _fmt_float(rec.eye_width_px, 2),
+                    _fmt_float(rec.iris_radius_px, 2),
+                    _fmt_float(rec.head_yaw_deg, 2),
+                    _fmt_float(rec.head_pitch_deg, 2),
+                    _fmt_float(rec.head_roll_deg, 2),
                     _fmt_bool(rec.full_face),
                     _fmt_bool(rec.pupil_refined),
                     _fmt_bool(rec.iris_refined),
@@ -591,7 +591,7 @@ def write_csv(records: Sequence[TimeSeriesRecord], output_path: Path) -> None:
                     _fmt_bool(rec.medial_canthus_refined),
                     rec.mode,
                     rec.eye,
-                    _fmt_float(rec.conjunctiva_gap_mm, 1),
+                    _fmt_float(rec.conjunctiva_gap_mm, 2),
                     _fmt_int(rec.conjunctiva_rays_found),
                     _fmt_int(rec.conjunctiva_rays_total),
                     _fmt_bool(rec.check_by_eye),
@@ -976,7 +976,7 @@ def _print_daily_summary(aggregates: Sequence[DailyAggregate], stat: DailyStat) 
         range_s = (
             f"{agg.min_value:.1f}-{agg.max_value:.1f}" if agg.count > 1 else f"{agg.value:.1f}"
         )
-        sd_s = f"{agg.std_dev:.1f}" if agg.std_dev is not None else "-"
+        sd_s = f"{agg.std_dev:.2f}" if agg.std_dev is not None else "-"
         if stat == "best2":
             status_s = "confirmed" if agg.confirmed else "unconfirmed"
             print(

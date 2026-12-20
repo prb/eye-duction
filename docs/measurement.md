@@ -76,9 +76,11 @@ The second row assumes the errors in the three shots are independent and that da
 
 The confidence bands and projected-date intervals on timeline charts and CLI summaries reflect only the scatter of the plotted scores:
 
-- **Linear and segmented recovery fits (`linear`, `exp-decay`, `hinge-linear`):** reflect variation of the plotted daily points around the fitted curve; they do not propagate the repeatability limits above.
-- **GP fits (`gp`, `auto`):** add pooled within-day variance (`pooled_var / n`) across multi-shot days, which is exact for a daily `mean` under independent shots but only an approximation for `median` and for `best2` (an order statistic drawn from a subset of shots).
+- **Linear and segmented recovery fits (`linear`, `exp-decay`, `hinge-linear`) and `auto` projected dates:** reflect variation of the plotted daily points around the fitted curve; they do not propagate the repeatability limits above or weight by shot count.
+- **GP bands (`gp`, `auto`):** add pooled within-day variance (`pooled_var / n`) across multi-shot days, which is exact for a daily `mean` under independent shots but only an approximation for `median` and for `best2` (an order statistic drawn from a subset of shots). `auto` adds it to the bands only; its projected date comes from the recovery fit, which does not.
 - **Excluded from every model:** calibration-reference error, systematic head-pose drift between days, and correlation among repeat shots taken in the same sitting. Treat plotted intervals as conditional on the recorded scores, not as full uncertainty on true anatomical change.
+
+Display tables round scores to one decimal to match measurement resolution. `measurements.csv` keeps extra decimal places for downstream calculations; those trailing digits are not meaningful on their own.
 
 ## How small a weakness can we see?
 

@@ -162,7 +162,7 @@ def _doubts(rec: TimeSeriesRecord, sitting: Sequence[TimeSeriesRecord]) -> list[
                 doubts.append(
                     (
                         "readings disagree",
-                        f"score {rec.score:.1f} against {typical:.1f} at a similar head turn: "
+                        f"score {rec.score:.2f} against {typical:.2f} at a similar head turn: "
                         "take another",
                     )
                 )
