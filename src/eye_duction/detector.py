@@ -24,6 +24,7 @@ from eye_duction.geometry import (
     Calibration,
     DuctionMeasurement,
     EyeGeometry,
+    FaceOnShot,
     HeadPose,
     Point2D,
     SidewaysMeasurement,
@@ -540,6 +541,8 @@ def _find_medial_canthus(
     if eye_width < 8.0:
         return None
     h, w = rgb.shape[:2]
+    if not (0.0 <= mp_med.x < w and 0.0 <= mp_med.y < h):
+        return None
     x0, x1 = max(0, int(mp_med.x - 0.6 * eye_width)), min(w, int(mp_med.x + 0.35 * eye_width))
     y0, y1 = max(0, int(mp_med.y - 0.45 * eye_width)), min(h, int(mp_med.y + 0.45 * eye_width))
     if x1 - x0 < 4 or y1 - y0 < 4:
@@ -707,6 +710,8 @@ def _find_nasal_iris_edge(
     if k == 0 or profile[k] < level:
         return None
     rise = float(profile[k] - profile[k - 1])
+    if rise <= 0.0:
+        return float(x0 + k)
     return x0 + k - (float(profile[k]) - level) / rise
 
 
@@ -1353,6 +1358,53 @@ class RightEyeDetector:
             fissure_mask_roi=out_fissure,
             sideways=out_sideways,
             eye=eye,
+        )
+
+    def measure_face_on(self, rgb: NDArray[np.uint8]) -> FaceOnShot:
+        """Locate both inner corners and nose-side iris edges in a face-on photo.
+
+        An iris edge is ``None`` when it cannot be found, for example when the eye is turned
+        towards the nose. A missing inner corner or head pose raises ``DetectionError``,
+        because the photo then has no usable scale.
+        """
+        max_x = float(rgb.shape[1] - 1)
+        mirrored = _as_u8(np.ascontiguousarray(rgb[:, ::-1, :]))
+
+        def flip(p: Point2D) -> Point2D:
+            return Point2D(max_x - p.x, p.y)
+
+        canthi: list[Point2D] = []
+        outer: list[Point2D] = []
+        edges: list[Point2D | None] = []
+        widths: list[float] = []
+        pose: HeadPose | None = None
+        for eye in ("right", "left"):
+            lat, med, iris, iris_r, _full, pose = self._detect_coarse_landmarks(rgb, eye=eye)
+            own = rgb if eye == "right" else mirrored
+            if eye == "left":
+                lat, med, iris = flip(lat), flip(med), flip(iris)
+            outer.append(lat if eye == "right" else flip(lat))
+            canthus = _find_medial_canthus(own, lat, med)
+            if canthus is None:
+                raise DetectionError(f"Could not find the inner corner of the {eye} eye")
+            nasal_x = _find_nasal_iris_edge(own, iris, iris_r)
+            # The edge search covers rows from 0.1 radius above the iris center to 0.5 below.
+            edge = None if nasal_x is None else Point2D(nasal_x, iris.y + 0.2 * iris_r)
+            widths.append(2.0 * iris_r)
+            if eye == "left":
+                canthus, edge = flip(canthus), None if edge is None else flip(edge)
+            canthi.append(canthus)
+            edges.append(edge)
+        if pose is None:
+            raise DetectionError("Head pose unavailable for a face-on measurement")
+        return FaceOnShot(
+            right_canthus=canthi[0],
+            left_canthus=canthi[1],
+            right_iris_edge=edges[0],
+            left_iris_edge=edges[1],
+            iris_width_px=float(np.mean(widths)),
+            outer_width_px=math.hypot(outer[1].x - outer[0].x, outer[1].y - outer[0].y),
+            head_pose=pose,
         )
 
     def detect_file(
