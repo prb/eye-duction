@@ -886,6 +886,63 @@ def _compute_records_trend(
     return fit_linear_trend(times, scores, trend_window_days=trend_window_days), []
 
 
+def _describe_shots(records: Sequence[TimeSeriesRecord]) -> str:
+    """Count, average and pooled within-day spread of measured shots."""
+    scored = [(r.timestamp, r.score) for r in records if r.score is not None]
+    if not scored:
+        return "0 shots"
+    scores = [score for _, score in scored]
+    days = [d for d in aggregate_by_day([t for t, _ in scored], scores) if d.std_dev is not None]
+    text = f"{len(scores)} shots, average {sum(scores) / len(scores):.2f}"
+    extra_shots = sum(d.count - 1 for d in days)
+    if extra_shots == 0:
+        return f"{text}, no day with repeat shots"
+    pooled = sum((d.count - 1) * (d.std_dev or 0.0) ** 2 for d in days) / extra_shots
+    return f"{text}, within-day spread (SD) {math.sqrt(pooled):.2f}"
+
+
+def _steep_turn_comparison(
+    records: Sequence[TimeSeriesRecord],
+    *,
+    trend_model: TrendModel = "linear",
+    clearance_threshold: float = DEFAULT_CLEARANCE_THRESHOLD,
+    trend_window_days: float | None = None,
+    daily: bool = True,
+    daily_stat: DailyStat = "mean",
+    include_trend: bool = True,
+) -> str | None:
+    """Show how much shots past the steep head-turn limit affect a sideways result (#62).
+
+    Returns ``None`` when no measured shot is that steep. The main result is not changed.
+    """
+    ok = [r for r in records if r.status == "ok" and r.score is not None]
+    kept = [
+        r for r in ok if r.head_yaw_deg is None or abs(r.head_yaw_deg) <= SIDEWAYS_STEEP_YAW_DEG
+    ]
+    if len(kept) == len(ok):
+        return None
+    limit = f"{SIDEWAYS_STEEP_YAW_DEG:g} deg"
+    lines = [
+        f"Effect of {len(ok) - len(kept)} shot(s) with the head turned more than {limit}:",
+        f"  With them (used above): {_describe_shots(ok)}",
+        f"  Without them:           {_describe_shots(kept)}",
+    ]
+    if include_trend:
+        analysis, _ = _compute_records_analysis(
+            kept,
+            trend_model=trend_model,
+            clearance_threshold=clearance_threshold,
+            trend_window_days=trend_window_days,
+            daily=daily,
+            daily_stat=daily_stat,
+        )
+        summary = (
+            "too few shots for a trend" if analysis is None else format_recovery_summary(analysis)
+        )
+        lines.append(f"  Trend without them:     {summary}")
+    return "\n".join(lines)
+
+
 def _print_daily_summary(aggregates: Sequence[DailyAggregate], stat: DailyStat) -> None:
     if not aggregates:
         return
@@ -1326,6 +1383,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         elif args.trend_window is not None and len(daily_aggs) >= 2:
             print("\nTrend skipped: fewer than 2 distinct days within --trend-window.")
+
+    # A minimum at or past the limit means steep turns were asked for.
+    if mode == "sideways" and (args.min_yaw or 0.0) < SIDEWAYS_STEEP_YAW_DEG:
+        comparison = _steep_turn_comparison(
+            records,
+            trend_model=trend_model,
+            clearance_threshold=clearance_threshold,
+            trend_window_days=args.trend_window,
+            daily=use_daily,
+            daily_stat=daily_stat,
+            include_trend=not args.no_trend,
+        )
+        if comparison is not None:
+            print(f"\n{comparison}")
 
     print(f"\nWrote {len(records)} row(s) to {args.output}")
     if overlay_dir is not None:
