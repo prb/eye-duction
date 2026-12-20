@@ -222,8 +222,13 @@ def _refine_pupil(
     mp_eye_width: float,
     *,
     spec_mask: NDArray[np.uint8] | None = None,
+    mp_iris_radius: float | None = None,
 ) -> tuple[Point2D, float] | None:
-    """Locate the dark pupil inside the eye opening (handles circular & foreshortened gaze)."""
+    """Locate the dark pupil inside the eye opening (handles circular & foreshortened gaze).
+
+    When ``mp_iris_radius`` is given, a pupil centered outside the MediaPipe iris circle is
+    rejected, so a lash or eyelid shadow elsewhere in the eye cannot be taken for the pupil.
+    """
     rh, rw = gray_clean.shape[:2]
     eye_cy = 0.5 * (mp_lat_roi.y + mp_med_roi.y)
     cy = 0.5 * (eye_cy + mp_iris_roi.y)
@@ -266,6 +271,8 @@ def _refine_pupil(
             cx_c = float(centroids[lbl, 0])
             cy_c = float(centroids[lbl, 1])
             dist = math.hypot((px0 + cx_c) - mp_iris_roi.x, (py0 + cy_c) - mp_iris_roi.y)
+            if mp_iris_radius is not None and dist > mp_iris_radius:
+                continue
             near_iris = dist <= mp_eye_width * 0.15
 
             # Only relax horizontal/circularity limits when the candidate sits near the
@@ -1174,6 +1181,7 @@ class RightEyeDetector:
             mp_iris_roi,
             mp_eye_width,
             spec_mask=spec_mask,
+            mp_iris_radius=mp_iris_r,
         )
         if pupil_res is not None:
             pupil_roi, pupil_r = pupil_res

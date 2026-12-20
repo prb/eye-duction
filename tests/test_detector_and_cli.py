@@ -590,6 +590,27 @@ def test_refine_pupil_handles_catchlight_clipped_pupil_and_rejects_lid_streak() 
     assert _refine_pupil(img_streak, mp_lat, mp_med, mp_iris, mp_w) is None
 
 
+def test_refine_pupil_ignores_dark_shadow_outside_the_iris() -> None:
+    """A darker round shadow beyond the MediaPipe iris circle never replaces the pupil (#52)."""
+    import cv2
+
+    from eye_duction.detector import _refine_pupil
+
+    mp_lat, mp_med, mp_iris = Point2D(20.0, 60.0), Point2D(140.0, 60.0), Point2D(95.0, 60.0)
+    img = np.full((120, 160), 130, dtype=np.uint8)
+    cv2.circle(img, (40, 62), 8, (5,), -1)  # shadow near the outer corner
+
+    unlimited = _refine_pupil(img, mp_lat, mp_med, mp_iris, 120.0)
+    assert unlimited is not None
+    assert abs(unlimited[0].x - 40.0) <= 2.0
+    assert _refine_pupil(img, mp_lat, mp_med, mp_iris, 120.0, mp_iris_radius=26.0) is None
+
+    cv2.circle(img, (97, 62), 8, (28,), -1)  # the real pupil, not quite as dark
+    limited = _refine_pupil(img, mp_lat, mp_med, mp_iris, 120.0, mp_iris_radius=26.0)
+    assert limited is not None
+    assert abs(limited[0].x - 97.0) <= 2.0
+
+
 def test_cli_rejects_daily_stat_with_no_daily(tmp_path: Path) -> None:
     """Explicitly passing --daily-stat together with --no-daily fails fast with exit code 2."""
     with pytest.raises(SystemExit) as exc_info:
