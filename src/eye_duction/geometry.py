@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
+from statistics import median
 
 MAX_SCORE = 4.0
 MIN_SCORE = 0.0
@@ -289,4 +290,146 @@ def compute_sideways_measurement(
         total_rays=total_rays,
         score_raw=score_raw,
         score=score,
+    )
+
+
+@dataclass(frozen=True)
+class FaceOnShot:
+    """Landmarks of both eyes in one face-on photo, for the inner-corner method (#52)."""
+
+    right_canthus: Point2D
+    left_canthus: Point2D
+    right_iris_edge: Point2D | None
+    left_iris_edge: Point2D | None
+    iris_width_px: float
+    outer_width_px: float
+    """Distance between the two outer corners, used only to check the scale."""
+    head_pose: HeadPose
+
+
+# Largest head-turn difference from the straight shots. Movement changed by up to about 0.7%
+# per degree in the first two sittings, so 8 degrees keeps that error near 5%.
+DEFAULT_MAX_YAW_CHANGE_DEG = 8.0
+# Largest change in inner-corner distance relative to outer-corner distance. Good shots changed
+# by up to 5.6%; misplaced inner corners on one small photo changed it by 17%.
+_MAX_SCALE_CHANGE = 0.10
+# Fewer usable straight or side-gaze shots per eye than this give movements but no percentage.
+# With one straight shot at a time, one sitting's percentage ranged from 92% to 106%.
+DEFAULT_MIN_SHOTS_PER_EYE = 3
+
+
+@dataclass(frozen=True)
+class AbductionMovement:
+    """How far each iris moved outward between straight and full side gaze.
+
+    Movements are in iris widths, one per usable shot. ``right_percent_of_left`` compares the
+    medians of the two eyes and does not depend on the iris width. It is ``None`` when either
+    eye has too few usable straight or side-gaze shots to trust it. Skipped side-gaze shots had
+    too much head turn, no visible iris edge, or inner corners that disagree with the straight
+    shots.
+    """
+
+    right_movements: tuple[float, ...]
+    left_movements: tuple[float, ...]
+    right: float
+    left: float
+    right_percent_of_left: float | None
+    straight_shots: int
+    skipped_shots: int
+
+
+def _between_corners(shot: FaceOnShot) -> float:
+    """Distance between the inner corners, after checking that the shot has a usable scale."""
+    between = math.hypot(
+        shot.left_canthus.x - shot.right_canthus.x, shot.left_canthus.y - shot.right_canthus.y
+    )
+    if between <= 0.0 or shot.outer_width_px <= 0.0:
+        raise ValueError("the inner corners and the outer corners must be distinct points")
+    return between
+
+
+def _corner_to_iris(shot: FaceOnShot, *, right_eye: bool) -> float | None:
+    """Distance from inner corner to iris edge, as a share of the distance between corners.
+
+    It is measured along the line joining the two inner corners, so a tilted head does not
+    change it, and it is positive towards the ear.
+    """
+    own, other, edge = (
+        (shot.right_canthus, shot.left_canthus, shot.right_iris_edge)
+        if right_eye
+        else (shot.left_canthus, shot.right_canthus, shot.left_iris_edge)
+    )
+    dx, dy = own.x - other.x, own.y - other.y
+    if edge is None:
+        return None
+    return ((edge.x - own.x) * dx + (edge.y - own.y) * dy) / _between_corners(shot) ** 2
+
+
+def compute_abduction_movement(
+    straight: Sequence[FaceOnShot],
+    right_gaze: Sequence[FaceOnShot],
+    left_gaze: Sequence[FaceOnShot],
+    *,
+    max_yaw_change_deg: float = DEFAULT_MAX_YAW_CHANGE_DEG,
+    min_shots_per_eye: int = DEFAULT_MIN_SHOTS_PER_EYE,
+) -> AbductionMovement:
+    """Measure each eye's outward movement in one sitting of face-on photos (#52).
+
+    Movement is the corner-to-iris distance in full side gaze minus the median distance looking
+    straight. The scale comes from the distance between the inner corners, never from the iris
+    in side gaze, which looks narrower as the eye turns. Raises ``ValueError`` when an eye has
+    no usable straight or side-gaze shot, or did not move outward.
+    """
+    if not math.isfinite(max_yaw_change_deg) or max_yaw_change_deg <= 0.0:
+        raise ValueError("max_yaw_change_deg must be a finite positive number")
+    if min_shots_per_eye < 1:
+        raise ValueError("min_shots_per_eye must be at least 1")
+    if not straight:
+        raise ValueError("at least one straight-ahead shot is needed")
+
+    if any(shot.iris_width_px <= 0.0 for shot in straight):
+        raise ValueError("iris_width_px must be positive")
+    iris_width = median(shot.iris_width_px / _between_corners(shot) for shot in straight)
+    straight_scale = median(_between_corners(shot) / shot.outer_width_px for shot in straight)
+    straight_yaw = median(shot.head_pose.yaw_deg for shot in straight)
+
+    skipped = 0
+    fewest_usable = len(straight)
+    movements: list[tuple[float, ...]] = []
+    for name, right_eye, shots in (("right", True, right_gaze), ("left", False, left_gaze)):
+        base = [
+            d for shot in straight if (d := _corner_to_iris(shot, right_eye=right_eye)) is not None
+        ]
+        if not base:
+            raise ValueError(f"no straight-ahead shot shows the {name} iris edge")
+        baseline = median(base)
+        moved: list[float] = []
+        for shot in shots:
+            distance = _corner_to_iris(shot, right_eye=right_eye)
+            scale = _between_corners(shot) / shot.outer_width_px
+            if (
+                distance is None
+                or abs(shot.head_pose.yaw_deg - straight_yaw) > max_yaw_change_deg
+                or abs(scale / straight_scale - 1.0) > _MAX_SCALE_CHANGE
+            ):
+                skipped += 1
+                continue
+            moved.append((distance - baseline) / iris_width)
+        if not moved:
+            raise ValueError(f"no usable shot of the {name} eye looking fully outward")
+        if median(moved) <= 0.0:
+            raise ValueError(f"the {name} eye did not move outward from the straight shots")
+        movements.append(tuple(moved))
+        fewest_usable = min(fewest_usable, len(base), len(moved))
+
+    right, left = median(movements[0]), median(movements[1])
+    enough = fewest_usable >= min_shots_per_eye
+    return AbductionMovement(
+        right_movements=movements[0],
+        left_movements=movements[1],
+        right=right,
+        left=left,
+        right_percent_of_left=100.0 * right / left if enough else None,
+        straight_shots=len(straight),
+        skipped_shots=skipped,
     )

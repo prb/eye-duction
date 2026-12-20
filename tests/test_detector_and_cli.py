@@ -647,6 +647,66 @@ def test_find_nasal_iris_edge_returns_none_without_a_clear_edge() -> None:
     assert _find_nasal_iris_edge(plain, Point2D(80.0, 400.0), 30.0) is None
 
 
+def test_find_nasal_iris_edge_handles_flat_midpoint() -> None:
+    """A step that pauses exactly halfway gives an edge, not a division by zero."""
+    from eye_duction.detector import _find_nasal_iris_edge
+
+    img = np.full((200, 300, 3), 50, dtype=np.uint8)
+    img[:, 140:160] = 100
+    img[:, 160:] = 150
+    edge = _find_nasal_iris_edge(img, Point2D(100.0, 100.0), 60.0)
+    assert edge is not None
+    assert 138.0 <= edge <= 162.0
+
+
+def test_find_medial_canthus_rejects_corner_outside_the_photo() -> None:
+    """A MediaPipe corner beyond the photo edge gives no corner (#54 review)."""
+    from eye_duction.detector import _find_medial_canthus
+
+    img = np.full((200, 300, 3), 150, dtype=np.uint8)
+    for outside in (Point2D(120.0, -20.0), Point2D(305.0, 100.0), Point2D(120.0, 210.0)):
+        assert _find_medial_canthus(img, Point2D(outside.x - 100.0, outside.y), outside) is None
+
+
+def test_measure_face_on_straight_photo_is_mirror_consistent() -> None:
+    """Both eyes are measured in one photo, and mirroring the photo swaps them."""
+    rgb = load_image_rgb(STRAIGHT_REF)
+    with RightEyeDetector(allow_download=False) as detector:
+        shot = detector.measure_face_on(rgb)
+        swapped = detector.measure_face_on(np.ascontiguousarray(rgb[:, ::-1, :]))
+    assert shot.right_iris_edge is not None
+    assert shot.left_iris_edge is not None
+    assert (
+        shot.right_iris_edge.x < shot.right_canthus.x < shot.left_canthus.x < shot.left_iris_edge.x
+    )
+    max_x = rgb.shape[1] - 1
+    tolerance = 0.1 * shot.iris_width_px
+    assert swapped.right_canthus.x == pytest.approx(max_x - shot.left_canthus.x, abs=tolerance)
+    assert swapped.left_canthus.x == pytest.approx(max_x - shot.right_canthus.x, abs=tolerance)
+    assert swapped.iris_width_px == pytest.approx(shot.iris_width_px, rel=0.05)
+
+
+def test_measure_face_on_requires_both_corners_and_a_pose(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without a corner or a head pose, the photo is refused."""
+    import eye_duction.detector as det_mod
+
+    rgb = np.full((200, 400, 3), 150, dtype=np.uint8)
+    with RightEyeDetector(allow_download=False) as detector:
+
+        def coarse(_rgb: Any, *, eye: MeasuredEye = "right") -> Any:
+            x = 100.0 if eye == "right" else 300.0
+            return Point2D(x - 40, 100), Point2D(x + 40, 100), Point2D(x, 100), 15.0, True, None
+
+        monkeypatch.setattr(detector, "_detect_coarse_landmarks", coarse)
+        with pytest.raises(DetectionError, match="inner corner of the right eye"):
+            detector.measure_face_on(rgb)
+        monkeypatch.setattr(det_mod, "_find_medial_canthus", lambda _rgb, _lat, med: med)
+        with pytest.raises(DetectionError, match="Head pose unavailable"):
+            detector.measure_face_on(rgb)
+
+
 def test_cli_rejects_daily_stat_with_no_daily(tmp_path: Path) -> None:
     """Explicitly passing --daily-stat together with --no-daily fails fast with exit code 2."""
     with pytest.raises(SystemExit) as exc_info:

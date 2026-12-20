@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 
 import pytest
 from hypothesis import given
@@ -14,7 +15,10 @@ from eye_duction.geometry import (
     MIN_SCORE,
     Calibration,
     EyeGeometry,
+    FaceOnShot,
+    HeadPose,
     Point2D,
+    compute_abduction_movement,
     compute_duction_measurement,
     compute_sideways_measurement,
     extract_head_pose_euler,
@@ -415,3 +419,147 @@ def test_sideways_measurement_validation() -> None:
         compute_sideways_measurement(5.0, 25.0, valid_rays=10, total_rays=9)
     with pytest.raises(ValueError, match="straight_gap_over_2r"):
         compute_sideways_measurement(5.0, 25.0, straight_gap_over_2r=0.0)
+
+
+def _face_on_shot(
+    right_mm: float | None,
+    left_mm: float | None,
+    *,
+    yaw: float = 0.0,
+    roll_deg: float = 0.0,
+    px_per_mm: float = 10.0,
+) -> FaceOnShot:
+    """Draw a face with inner corners 32 mm apart and the given corner-to-iris distances."""
+    c, s = math.cos(math.radians(roll_deg)), math.sin(math.radians(roll_deg))
+
+    def at(x_mm: float, y_mm: float) -> Point2D:
+        x, y = x_mm * px_per_mm, y_mm * px_per_mm
+        return Point2D(500.0 + c * x - s * y, 400.0 + s * x + c * y)
+
+    return FaceOnShot(
+        right_canthus=at(-16.0, 0.0),
+        left_canthus=at(16.0, 0.0),
+        right_iris_edge=None if right_mm is None else at(-16.0 - right_mm, -2.0),
+        left_iris_edge=None if left_mm is None else at(16.0 + left_mm, -2.0),
+        iris_width_px=11.7 * px_per_mm,
+        outer_width_px=96.0 * px_per_mm,
+        head_pose=HeadPose(yaw_deg=yaw, pitch_deg=0.0, roll_deg=roll_deg),
+    )
+
+
+@given(
+    right=st.floats(min_value=2.0, max_value=14.0),
+    left=st.floats(min_value=2.0, max_value=14.0),
+    roll=st.floats(min_value=-15.0, max_value=15.0),
+    zoom=st.floats(min_value=3.0, max_value=30.0),
+)
+def test_abduction_movement_ignores_head_tilt_and_distance(
+    right: float, left: float, roll: float, zoom: float
+) -> None:
+    """Known movements are recovered when side shots are tilted and at another distance."""
+    result = compute_abduction_movement(
+        [_face_on_shot(9.0, 8.0)],
+        [_face_on_shot(9.0 + right, None, roll_deg=roll, px_per_mm=zoom)],
+        [_face_on_shot(None, 8.0 + left, roll_deg=-roll, px_per_mm=zoom)],
+        min_shots_per_eye=1,
+    )
+    assert result.right == pytest.approx(right / 11.7)
+    assert result.left == pytest.approx(left / 11.7)
+    assert result.right_percent_of_left == pytest.approx(100.0 * right / left)
+    assert result.skipped_shots == 0
+
+
+def test_abduction_movement_uses_medians_and_skips_unusable_shots() -> None:
+    """One bad straight or side shot does not move the result; turned heads are skipped."""
+    result = compute_abduction_movement(
+        [
+            _face_on_shot(9.0, 9.0, yaw=2.0),
+            _face_on_shot(9.0, 9.0),
+            _face_on_shot(9.0, 9.0),
+            _face_on_shot(30.0, None),
+        ],
+        [
+            _face_on_shot(18.0, None),
+            _face_on_shot(18.2, None, yaw=7.9),
+            _face_on_shot(12.0, None),
+            _face_on_shot(25.0, None, yaw=8.1),
+        ],
+        [
+            _face_on_shot(None, 19.0),
+            _face_on_shot(None, None),
+            _face_on_shot(None, 19.1),
+            _face_on_shot(None, 18.0),
+        ],
+    )
+    assert result.straight_shots == 4
+    assert result.skipped_shots == 2
+    assert len(result.right_movements) == 3
+    assert result.right == pytest.approx(9.0 / 11.7)
+    assert result.right_percent_of_left == pytest.approx(90.0)
+
+
+def test_abduction_movement_skips_shots_with_misplaced_corners() -> None:
+    """Inner corners found too close together would inflate the movement, so the shot is out."""
+    good = _face_on_shot(18.0, None)
+    nudged = replace(good, left_canthus=Point2D(good.left_canthus.x - 50.0, good.left_canthus.y))
+    straight, left = [_face_on_shot(9.0, 9.0)], [_face_on_shot(None, 18.0)]
+    result = compute_abduction_movement(straight, [good, nudged], left)
+    assert result.right_movements == pytest.approx([9.0 / 11.7])
+    assert result.skipped_shots == 1
+    with pytest.raises(ValueError, match="no usable shot of the right eye"):
+        compute_abduction_movement(straight, [nudged], left)
+
+
+def test_abduction_movement_needs_three_shots_per_eye_for_a_percentage() -> None:
+    """With too few shots for either eye, the movements are reported without a percentage."""
+    straight = [_face_on_shot(9.0, 9.0)] * 3
+    right, left = _face_on_shot(18.0, None), _face_on_shot(None, 19.0)
+    full = compute_abduction_movement(straight, [right] * 3, [left] * 3)
+    assert full.right_percent_of_left == pytest.approx(90.0)
+    for n_right, n_left in ((2, 3), (3, 2), (1, 1)):
+        few = compute_abduction_movement(straight, [right] * n_right, [left] * n_left)
+        assert few.right_percent_of_left is None
+        assert few.right == pytest.approx(9.0 / 11.7)
+    turned = _face_on_shot(18.0, None, yaw=20.0)
+    skipped = compute_abduction_movement(straight, [right, right, turned], [left] * 3)
+    assert skipped.right_percent_of_left is None
+
+    # Straight shots set the baseline for both eyes, so they need the same minimum.
+    one_eye_hidden = [*straight[:2], _face_on_shot(9.0, None)]
+    for too_few in (straight[:1], straight[:2], one_eye_hidden):
+        assert (
+            compute_abduction_movement(too_few, [right] * 3, [left] * 3).right_percent_of_left
+            is None
+        )
+
+
+def test_abduction_movement_validation() -> None:
+    """Sittings that cannot give a meaningful percentage raise a clear error."""
+    straight, right, left = (
+        [_face_on_shot(9.0, 9.0)],
+        [_face_on_shot(18.0, None)],
+        [_face_on_shot(None, 18.0)],
+    )
+    with pytest.raises(ValueError, match="straight-ahead shot is needed"):
+        compute_abduction_movement([], right, left)
+    with pytest.raises(ValueError, match="shows the left iris edge"):
+        compute_abduction_movement([_face_on_shot(9.0, None)], right, left)
+    with pytest.raises(ValueError, match="no usable shot of the right eye"):
+        compute_abduction_movement(straight, [], left)
+    with pytest.raises(ValueError, match="no usable shot of the left eye"):
+        compute_abduction_movement(straight, right, [_face_on_shot(None, 18.0, yaw=20.0)])
+    with pytest.raises(ValueError, match="right eye did not move outward"):
+        compute_abduction_movement(straight, [_face_on_shot(8.0, None)], left)
+    with pytest.raises(ValueError, match="min_shots_per_eye"):
+        compute_abduction_movement(straight, right, left, min_shots_per_eye=0)
+    with pytest.raises(ValueError, match="iris_width_px"):
+        compute_abduction_movement([replace(straight[0], iris_width_px=0.0)], right, left)
+    with pytest.raises(ValueError, match="max_yaw_change_deg"):
+        compute_abduction_movement(straight, right, left, max_yaw_change_deg=0.0)
+    same = replace(straight[0], left_canthus=straight[0].right_canthus)
+    with pytest.raises(ValueError, match="distinct"):
+        compute_abduction_movement([same], right, left)
+    with pytest.raises(ValueError, match="distinct"):
+        compute_abduction_movement(
+            straight, [replace(right[0], left_canthus=right[0].right_canthus)], left
+        )
