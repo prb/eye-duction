@@ -130,6 +130,10 @@ def _unusable_advice(rec: TimeSeriesRecord) -> str:
 def _doubts(rec: TimeSeriesRecord, sitting: Sequence[TimeSeriesRecord]) -> list[tuple[str, str]]:
     """`(flag, advice)` reasons to double-check a photo, given the sitting's shots of its eye."""
     doubts: list[tuple[str, str]] = []
+    if rec.check_by_eye:
+        doubts.append(
+            ("no white found", "no white found: check by eye that the iris reaches the corner")
+        )
     if rec.head_yaw_deg is not None and abs(rec.head_yaw_deg) > SIDEWAYS_STEEP_YAW_DEG:
         doubts.append(
             ("steep turn", f"head turn {abs(rec.head_yaw_deg):.0f}° is steep: turn less, {_AIM}")

@@ -35,6 +35,7 @@ def _rec(
     pitch: float | None = 0.0,
     width: float | None = 120.0,
     score: float | None = None,
+    rays: int | None = None,
     at: datetime = T0,
 ) -> TimeSeriesRecord:
     return TimeSeriesRecord(
@@ -62,6 +63,8 @@ def _rec(
         medial_canthus_refined=None,
         mode="sideways",
         eye=eye,
+        conjunctiva_rays_found=rays,
+        conjunctiva_rays_total=None if rays is None else 9,
     )
 
 
@@ -165,6 +168,24 @@ def test_doubtful_photos_are_checked_but_usable() -> None:
     assert "head turn 45° is steep" in steep.advice[0]
     assert "83 px, need 80" in narrow.advice[0]
     assert (sitting.usable("right"), sitting.usable("left")) == (1, 1)
+
+
+@pytest.mark.parametrize(("rays", "flagged"), [(0, True), (2, True), (3, False), (9, False)])
+def test_zero_without_enough_rays_is_checked_by_eye_but_usable(rays: int, flagged: bool) -> None:
+    """A 0.00 that only means "no white found" is kept, with a request to look at the photo."""
+    rec = _rec("z.jpg", "right", yaw=30.0, score=0.0 if flagged else 0.8, rays=rays)
+    other = _rec("z.jpg", "left", status="skipped", error="wrong way", yaw=30.0)
+    (sitting,) = _assess((rec, other))
+    (photo,) = sitting.photos
+    assert rec.check_by_eye is flagged
+    assert photo.status == ("CHECK" if flagged else "OK")
+    assert photo.flags == (("no white found",) if flagged else ())
+    assert sitting.usable("right") == 1
+
+
+def test_check_by_eye_is_unknown_without_ray_counts() -> None:
+    """Axial and unmeasured photos have no rays, so the flag stays empty."""
+    assert _rec("a.jpg", "right", score=0.0).check_by_eye is None
 
 
 def test_score_disagreement_needs_same_eye_sitting_and_similar_turn() -> None:

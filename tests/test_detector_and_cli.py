@@ -321,6 +321,8 @@ def test_cli_sideways_mode_end_to_end(tmp_path: Path) -> None:
     for row in by_name.values():
         assert row["conjunctiva_rays_total"] == "9"
         assert 0 <= int(row["conjunctiva_rays_found"]) <= 9
+        expected = "true" if int(row["conjunctiva_rays_found"]) < 3 else "false"
+        assert row["check_by_eye"] == expected
     # Visible conjunctiva on a straight-ahead eye is found by most rays.
     assert int(by_name["straight_copy.jpg"]["conjunctiva_rays_found"]) >= 5
 
@@ -365,6 +367,7 @@ def test_sideways_excludes_reference_files_and_skips_under_turned(
     assert rows[0]["score"] == ""
     assert rows[0]["conjunctiva_rays_found"] == ""
     assert rows[0]["conjunctiva_rays_total"] == ""
+    assert rows[0]["check_by_eye"] == ""
     assert float(rows[0]["head_yaw_deg"]) > 5.0
 
 

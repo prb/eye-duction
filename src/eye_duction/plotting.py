@@ -38,6 +38,7 @@ class PosePoint:
     pitch_deg: float | None = None
     skipped: bool = False
     score: float | None = None
+    check_by_eye: bool = False
 
 
 def _fmt_date(dt: datetime, *, include_year: bool = True) -> str:
@@ -271,6 +272,7 @@ def plot_timeline(
     the accepted yaw band, and skipped photos as hollow markers.
     `steep_yaw_deg` closes the top of that band, and accepted shots turned further are ringed
     on the timeline (with or without the panel) because their scores run high.
+    Accepted shots marked `check_by_eye` are drawn as open markers on the timeline.
     """
     if len(timestamps) != len(scores):
         raise ValueError("timestamps and scores must have equal length")
@@ -938,6 +940,23 @@ def plot_timeline(
             s=46,
             label=point_label,
             zorder=6,
+        )
+
+    unproven = [
+        ((p.timestamp.timestamp() - origin_sec) / _SECONDS_PER_DAY, p.score)
+        for p in pose_points or ()
+        if p.check_by_eye and not p.skipped and p.score is not None
+    ]
+    if unproven:
+        ax.scatter(
+            [day for day, _ in unproven],
+            [score for _, score in unproven],
+            facecolors="white",
+            edgecolors="#222222",
+            linewidths=1.3,
+            s=46,
+            label="No white found (check by eye)",
+            zorder=6.5,
         )
 
     if steep_yaw_deg is not None:

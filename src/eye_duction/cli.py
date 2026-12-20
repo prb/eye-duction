@@ -22,6 +22,7 @@ import cv2
 from eye_duction.detector import (
     DEFAULT_SIDEWAYS_MAX_PITCH_DEG,
     DEFAULT_SIDEWAYS_MIN_YAW_DEG,
+    SIDEWAYS_MIN_VALID_RAYS,
     SIDEWAYS_STEEP_YAW_DEG,
     DetectionError,
     EyeDetectionResult,
@@ -104,6 +105,18 @@ class TimeSeriesRecord:
     conjunctiva_rays_found: int | None = None
     conjunctiva_rays_total: int | None = None
 
+    @property
+    def check_by_eye(self) -> bool | None:
+        """Whether a sideways 0.00 means "no white found" rather than a measured gap.
+
+        The iris may be truly buried, which is the best result, or a thin strip of white may
+        have been missed (#48). The tool cannot tell these apart, so the score is kept and the
+        photo needs a look. ``None`` when no rays were measured.
+        """
+        if self.conjunctiva_rays_found is None:
+            return None
+        return self.conjunctiva_rays_found < SIDEWAYS_MIN_VALID_RAYS
+
 
 CSV_COLUMNS: tuple[str, ...] = (
     "timestamp",
@@ -132,6 +145,7 @@ CSV_COLUMNS: tuple[str, ...] = (
     "conjunctiva_gap_mm",
     "conjunctiva_rays_found",
     "conjunctiva_rays_total",
+    "check_by_eye",
     "error",
 )
 
@@ -579,6 +593,7 @@ def write_csv(records: Sequence[TimeSeriesRecord], output_path: Path) -> None:
                     _fmt_float(rec.conjunctiva_gap_mm, 2),
                     _fmt_int(rec.conjunctiva_rays_found),
                     _fmt_int(rec.conjunctiva_rays_total),
+                    _fmt_bool(rec.check_by_eye),
                     rec.error,
                 ]
             )
@@ -720,6 +735,7 @@ def write_timeline_plot(
                         pitch_deg=r.head_pitch_deg,
                         skipped=False,
                         score=r.score,
+                        check_by_eye=bool(r.check_by_eye),
                     )
                 )
             elif r.status in ("skipped", "excluded_yaw"):
@@ -974,7 +990,7 @@ def _print_summary(
         yaw_s = f"{rec.head_yaw_deg:+.1f}d" if rec.head_yaw_deg is not None else "-"
         gap_s = f"{rec.lateral_sclera_px:.1f}" if rec.lateral_sclera_px is not None else "-"
         if rec.status == "ok":
-            status_s = "ok"
+            status_s = "ok (no white found: check by eye)" if rec.check_by_eye else "ok"
         elif rec.status == "excluded_yaw":
             status_s = "excluded_yaw"
         elif rec.status == "skipped":

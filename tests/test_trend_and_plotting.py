@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import statistics
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from itertools import pairwise
 from pathlib import Path
@@ -1062,6 +1063,30 @@ def test_steep_head_turns_are_ringed_and_target_band_is_bounded(
     )
     assert rings == pytest.approx(ringed_days)
     assert bands == ([] if band is None else [band])
+
+
+@pytest.mark.parametrize("panel", [True, False])
+def test_zeros_without_white_are_open_markers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, panel: bool
+) -> None:
+    """Accepted shots where no white was found are marked; measured and excluded ones are not."""
+    from matplotlib.figure import Figure
+
+    marked: list[tuple[float, float]] = []
+
+    def _spy_savefig(self: Figure, fname: str | Path) -> None:
+        for col in self.axes[0].collections:
+            if str(col.get_label()).startswith("No white found"):
+                marked.extend((float(x), float(y)) for x, y in np.asarray(col.get_offsets()))
+
+    monkeypatch.setattr(Figure, "savefig", _spy_savefig)
+    recs = [
+        replace(_sideways_rec(0, 32.0), conjunctiva_rays_found=8),
+        replace(_sideways_rec(1, 32.0), score=0.0, conjunctiva_rays_found=1),
+        replace(_sideways_rec(2, 45.0, status="excluded_yaw"), score=0.0, conjunctiva_rays_found=1),
+    ]
+    assert write_timeline_plot(recs, tmp_path / "chart.png", mode="sideways", show_pose_panel=panel)
+    assert marked == [pytest.approx((1.0, 0.0))]
 
 
 def test_aggregate_by_day_best2_yaw_window_and_repeatability() -> None:
