@@ -222,8 +222,13 @@ def _refine_pupil(
     mp_eye_width: float,
     *,
     spec_mask: NDArray[np.uint8] | None = None,
+    mp_iris_radius: float | None = None,
 ) -> tuple[Point2D, float] | None:
-    """Locate the dark pupil inside the eye opening (handles circular & foreshortened gaze)."""
+    """Locate the dark pupil inside the eye opening (handles circular & foreshortened gaze).
+
+    When ``mp_iris_radius`` is given, a pupil centered outside the MediaPipe iris circle is
+    rejected, so a lash or eyelid shadow elsewhere in the eye cannot be taken for the pupil.
+    """
     rh, rw = gray_clean.shape[:2]
     eye_cy = 0.5 * (mp_lat_roi.y + mp_med_roi.y)
     cy = 0.5 * (eye_cy + mp_iris_roi.y)
@@ -266,6 +271,8 @@ def _refine_pupil(
             cx_c = float(centroids[lbl, 0])
             cy_c = float(centroids[lbl, 1])
             dist = math.hypot((px0 + cx_c) - mp_iris_roi.x, (py0 + cy_c) - mp_iris_roi.y)
+            if mp_iris_radius is not None and dist > mp_iris_radius:
+                continue
             near_iris = dist <= mp_eye_width * 0.15
 
             # Only relax horizontal/circularity limits when the candidate sits near the
@@ -655,6 +662,52 @@ def _refine_iris_oblique(
                     best_result = (Point2D(icx, icy), rc)
 
     return best_result
+
+
+# Smallest iris-to-sclera step, in green levels, accepted as the nasal iris edge.
+_NASAL_EDGE_MIN_CONTRAST = 15.0
+
+
+def _find_nasal_iris_edge(
+    rgb: NDArray[np.uint8], mp_iris: Point2D, mp_iris_radius: float
+) -> float | None:
+    """Return the x position of a right eye's nose-side iris edge in a face-on photo.
+
+    Looks for the steepest dark-to-bright step towards the nose, then takes the point halfway
+    between the two levels. Fitting no circle keeps this usable in far gaze, where the iris
+    looks like a narrow ellipse. Returns ``None`` when there is no clear step.
+    """
+    h, w = rgb.shape[:2]
+    r = mp_iris_radius
+    if r < 4.0:
+        return None
+    # Rows just below the iris center avoid most window reflections and the upper lid.
+    y0, y1 = max(0, int(mp_iris.y - 0.1 * r)), min(h, int(mp_iris.y + 0.5 * r) + 1)
+    x0, x1 = max(0, int(mp_iris.x)), min(w, int(mp_iris.x + 1.7 * r))
+    half = max(2, round(0.12 * r))
+    first = int(0.35 * r)
+    if y1 <= y0 or x1 - x0 <= first + 2 * half:
+        return None
+    green = cv2.GaussianBlur(rgb[y0:y1, x0:x1, 1].astype(np.float32), (0, 0), max(0.6, 0.02 * r))
+    profile = np.median(green, axis=0)
+
+    step = np.full(profile.shape, -np.inf)
+    step[half:-half] = profile[2 * half :] - profile[: -2 * half]
+    k = first + int(np.argmax(step[first:]))
+    dark = float(np.median(profile[max(0, k - 3 * half) : max(1, k - half)]))
+    bright = float(profile[k : k + 2 * half + 1].max())
+    if bright - dark < _NASAL_EDGE_MIN_CONTRAST:
+        return None
+
+    level = 0.5 * (dark + bright)
+    while k > 0 and profile[k] > level:
+        k -= 1
+    while k < len(profile) - 1 and profile[k] < level:
+        k += 1
+    if k == 0 or profile[k] < level:
+        return None
+    rise = float(profile[k] - profile[k - 1])
+    return x0 + k - (float(profile[k]) - level) / rise
 
 
 def _measure_two_valley_conjunctiva_single(
@@ -1174,6 +1227,7 @@ class RightEyeDetector:
             mp_iris_roi,
             mp_eye_width,
             spec_mask=spec_mask,
+            mp_iris_radius=mp_iris_r,
         )
         if pupil_res is not None:
             pupil_roi, pupil_r = pupil_res
